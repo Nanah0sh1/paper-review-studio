@@ -7,7 +7,8 @@ build_redline_pdf returns a JSON-ready result (including an absolute pdf_path).
 build_en_section_diff returns {ok, base_v, target_v, added, deleted, sections}.
 Sections have id, title, file, added, deleted, raw={left,right} and blocks.
 Each block has id, kind, status (equal/insert/delete/replace), added, deleted,
-raw={left,right} (literal TeX),
+raw={left,right} (literal TeX), spans={left,right} (half-open Unicode offsets
+and inclusive one-based line numbers, or null when that side is absent),
 sbs={left,right}, inline and clean (escaped HTML fragments). Use textContent
 for raw, innerHTML for rendered modes, then KaTeX auto-render with $$ before $.
 Counts include words, numbers and atomic formulas, citations and references,
@@ -30,14 +31,16 @@ import subprocess
 import sys
 import tempfile
 import threading
+from bisect import bisect_right
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
 
 __all__ = [
     "list_en_versions", "snapshot_en_version", "get_en_version_dir",
-    "build_redline_pdf", "build_en_section_diff",
+    "build_redline_pdf", "build_en_section_diff", "section_files", "section_blocks",
 ]
 
 _LOCKS = {}
@@ -108,6 +111,16 @@ def _chapters(root, main_tex, source):
         names = sorted(p.name for p in root.glob("*.tex") if p.name != main_tex)
     # A single-file paper still has a reviewable document body.
     return list(dict.fromkeys(names)) or [main_tex]
+
+
+def section_id(name):
+    return "tex-" + hashlib.sha256(name.encode()).hexdigest()[:16]
+
+
+def section_files(paper, main_tex):
+    """The only editable TeX units are sections discovered from the live entry point."""
+    source = (paper / validate_main(main_tex)).read_bytes().decode("utf-8")
+    return {section_id(name): name for name in _chapters(paper, main_tex, source)}
 
 
 def _sources(root, main_tex):
@@ -456,7 +469,7 @@ _BOUNDARY = re.compile(
     r"|\\(?P<heading>(?:sub){0,2}section)\*?\s*(?:\[[^\]]*\]\s*)?(?=\{)"
     r"|\\(?P<runin>item|para)\b"
     r"|\\addcontentsline\{toc\}\{section\}\{[^{}]*\}"
-    r"|\n[ \t]*\n+", re.S)
+    r"|\r?\n[ \t]*\r?\n+", re.S)
 _GROUPS = re.compile(r"\\.|[{}]", re.S)
 
 
@@ -484,23 +497,57 @@ def _uncomment(text):
     return re.sub(r"\\.|%[^\n]*", lambda m: "" if m[0].startswith("%") else m[0], text)
 
 
-class _Block(NamedTuple):
+@dataclass(frozen=True)
+class _Block:
     kind: str
     raw: str
-    marker: str = ""
+    marker: str
+    # Coordinates must not turn unchanged blocks into revisions after an insertion.
+    raw_start: int = field(compare=False)
+    raw_end: int = field(compare=False)
+    start_line: int = field(compare=False)
+    end_line: int = field(compare=False)
+
+    def span(self):
+        return dict(raw_start=self.raw_start, raw_end=self.raw_end,
+                    start_line=self.start_line, end_line=self.end_line)
 
 
-def _blocks(source):
-    # Mask comments without moving source offsets used for literal raw mode.
-    masked = _mask_comments(source)
-    pos = start = 0
+def _body_bounds(source, main):
+    if main:
+        masked = _mask_comments(source)
+        begin = _BEGIN.search(masked)
+        if begin:
+            end = masked.find(r"\end{document}", begin.end())
+            return begin.end(), end if end >= 0 else len(source)
+    return 0, len(source)
+
+
+def section_blocks(source, main=False):
+    """Yield literal slices of the full UTF-8-decoded file, including for a single-file paper."""
+    first, limit = _body_bounds(source, main)
+    yield from _blocks(source, first, limit)
+
+
+def _blocks(source, first=0, limit=None):
+    # Mask comments for parsing only. Never reconstruct edit spans from rendered text.
+    masked = _mask_comments(source[:limit])
+    line_starts = [0, *(m.end() for m in re.finditer(r"\r\n?|\n", source))]
+
+    def block(kind, start, stop, marker=""):
+        return _Block(kind, source[start:stop], marker, start, stop,
+                      bisect_right(line_starts, start), bisect_right(line_starts, stop - 1))
+
+    pos = start = first
     kind, marker = "paragraph", ""
     lists = []
     while True:
         m = _BOUNDARY.search(masked, pos)
-        end = m.start() if m else len(source)
-        if masked[start:end].strip():
-            yield _Block(kind, source[start:end].strip(), marker)
+        end = m.start() if m else len(masked)
+        segment = masked[start:end]
+        if segment.strip():
+            # Leave indentation, separating whitespace and surrounding comments untouched.
+            yield block(kind, end - len(segment.lstrip()), start + len(segment.rstrip()), marker)
         if not m:
             return
         kind, marker = "paragraph", ""
@@ -508,13 +555,18 @@ def _blocks(source):
         if m["env"] or m["display"]:
             env = (m["env"] or "").rstrip("*")
             kind_name = env if env in ("table", "figure") else "equation"
-            yield _Block(kind_name, source[m.start():pos])
+            yield block(kind_name, m.start(), pos)
         elif m["heading"]:
-            _, pos = _group(masked, pos)
+            try:
+                _, pos = _group(masked, pos)
+            except ValueError:
+                # Keep an incomplete heading editable without absorbing the rest of the file.
+                start = m.start()
+                continue
             label = re.match(r"\s*\\label\s*\{[^{}]+\}", masked[pos:])
             if label:
                 pos += label.end()
-            yield _Block(m["heading"], source[m.start():pos])
+            yield block(m["heading"], m.start(), pos)
             start = pos
         elif m["runin"]:
             kind, start = m["runin"], m.start()
@@ -691,6 +743,14 @@ def _table_rows(raw):
 
 
 def _parts(block, refs):
+    try:
+        return _render_parts(block, refs)
+    except ValueError:
+        # A save without compilation can leave a TeX argument unfinished.
+        return ["<pre>", [_Token(html.escape(block.raw))], "</pre>"]
+
+
+def _render_parts(block, refs):
     """Alternate fixed HTML structure with editable token lists (one per cell)."""
     if not block:
         return []
@@ -803,6 +863,8 @@ def _block_diff(old, new, refs_a, refs_b, block_id):
               "equal" if old == new and a == b else "replace")
     return dict(id=block_id, kind=(new or old).kind, status=status, added=added, deleted=deleted,
                 raw=dict(left=old.raw if old else "", right=new.raw if new else ""),
+                spans=dict(left=old.span() if old else None, right=new.span() if new else None),
+                **(new.span() if new else {}),
                 sbs=dict(left=left, right=right), inline=inline, clean=clean)
 
 
@@ -861,7 +923,10 @@ def _macros(source):
     preamble = _BEGIN.split(_uncomment(source), maxsplit=1)[0]
     macros = {}
     for m in _COMMAND.finditer(preamble):
-        body, _ = _group(preamble, m.end())
+        try:
+            body, _ = _group(preamble, m.end())
+        except ValueError:
+            continue
         if m[1] not in _SYMBOLS and "#" not in body:
             macros[m[1]] = body.strip()
     return macros
@@ -877,10 +942,14 @@ def _title(name, source, number, refs):
         return "Abstract"
     m = re.search(r"\\section(\*?)\s*(?:\[[^\]]*\])?\s*(?=\{)", text)
     if m:
-        title, _ = _group(text, m.end())
-        rendered = _join(_tokens(title, refs))
-        plain = html.unescape(re.sub(r"<[^>]+>", "", rendered)).strip()
-        return plain if m[1] else f"§{number} {plain}"
+        try:
+            title, _ = _group(text, m.end())
+            rendered = _join(_tokens(title, refs))
+        except ValueError:
+            pass  # Use the filename until the author closes the argument.
+        else:
+            plain = html.unescape(re.sub(r"<[^>]+>", "", rendered)).strip()
+            return plain if m[1] else f"§{number} {plain}"
     stem = Path(name).stem
     words = re.sub(r"[_-]+", " ", re.sub(r"^\d+[-_. ]*", "", stem)).strip() or stem
     return words[:1].upper() + words[1:]
@@ -889,17 +958,13 @@ def _title(name, source, number, refs):
 def _load_sections(directory, main_tex):
     files, names = _sources(directory, main_tex)
     main = files[main_tex].decode("utf-8")
-    sources = {}
-    for name in names:
-        text = files[name].decode("utf-8")
-        if name == main_tex:
-            text = _BEGIN.split(text, maxsplit=1)[-1].split(r"\end{document}", 1)[0]
-        sources[name] = text
-    blocks = {name: list(_blocks(source)) for name, source in sources.items()}
+    sources = {name: files[name].decode("utf-8") for name in names}
+    blocks = {name: list(section_blocks(source, name == main_tex)) for name, source in sources.items()}
     refs = _References(_references(blocks.values()), _macros(main))
     titles, number = {}, 1
     for name, source in sources.items():
-        titles[name] = _title(name, source, number, refs)
+        start, stop = _body_bounds(source, name == main_tex)
+        titles[name] = _title(name, source[start:stop], number, refs)
         number += sum(b.kind == "section" and not b.raw.startswith(r"\section*") for b in blocks[name])
     return sources, blocks, refs, titles
 
@@ -915,7 +980,7 @@ def build_en_section_diff(workspace, paper_dir, base_v, target_v, main_tex="main
     sections = []
     for name in dict.fromkeys([*b, *a]):
         # Stable, HTML-safe anchors also distinguish same-named files in different folders.
-        stem = "tex-" + hashlib.sha256(name.encode()).hexdigest()[:16]
+        stem = section_id(name)
         title = titles_b.get(name) or titles_a.get(name) or Path(name).stem
         blocks = [_block_diff(old, new, refs_a, refs_b, f"{stem}-{n}")
                   for n, (old, new) in enumerate(_align(a.get(name, []), b.get(name, [])), 1)]

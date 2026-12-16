@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
@@ -119,71 +120,74 @@ def parse_table(lines):
     return {"headers": headers, "aligns": aligns, "rows": rows, "ncols": ncols}
 
 
+_MD_FENCE = re.compile(r"(\x60{3,}|~{3,})")
+_MD_LIST = re.compile(r"(?:[-*+]|\d+[.)])\s+")
+_MD_HEADING = re.compile(r"(#{1,6})\s+(.+)")
+
+
 def parse_markdown_blocks(txt):
-    """Parse a Markdown chapter into logical blocks (table, math, heading, hr, list, p)."""
-    if not txt:
-        return []
-    lines = txt.splitlines()
+    """Keep original line endings and indentation; offsets exclude the final separator."""
+    rows = txt.splitlines(keepends=True)
+    lines = [row.rstrip("\r\n") for row in rows]
+    offsets = [0]
+    for row in rows:
+        offsets.append(offsets[-1] + len(row))
+
+    def kind(line):
+        s = line.strip()
+        if not s:
+            return None
+        if _MD_FENCE.match(s):
+            return "code"
+        if s.startswith("$$"):
+            return "math"
+        if s.startswith("|") and s.endswith("|"):
+            return "table"
+        if s == "---":
+            return "hr"
+        heading = _MD_HEADING.match(s)
+        if heading:
+            return f"h{len(heading[1])}"
+        return "list" if _MD_LIST.match(s) else "p"
+
     blocks = []
     i = 0
-    n = len(lines)
-    while i < n:
-        s = lines[i].strip()
-        if not s:
-            i += 1
-            continue
-
-        # Multi-line or single-line display math $$...$$
-        if s.startswith("$$"):
-            math_lines = [lines[i]]
-            if s != "$$" and s.endswith("$$") and len(s) > 4:
-                i += 1
-            else:
-                i += 1
-                while i < n:
-                    math_lines.append(lines[i])
-                    if lines[i].strip().endswith("$$"):
-                        i += 1
-                        break
-                    i += 1
-            raw = "\n".join(math_lines)
-            blocks.append({"type": "math", "raw": raw, "text": raw})
-            continue
-
-        # Markdown table (consecutive pipe lines)
-        if s.startswith("|") and s.endswith("|"):
-            tbl_lines = []
-            while i < n and lines[i].strip().startswith("|") and lines[i].strip().endswith("|"):
-                tbl_lines.append(lines[i])
-                i += 1
-            raw = "\n".join(tbl_lines)
-            blocks.append({"type": "table", "raw": raw, "table": parse_table(tbl_lines)})
-            continue
-
-        if s == "---":
-            blocks.append({"type": "hr", "raw": s, "text": s})
-            i += 1
-            continue
-
-        if s.startswith("### "):
-            blocks.append({"type": "h3", "raw": s, "text": s[4:]})
-            i += 1
-            continue
-        if s.startswith("## "):
-            blocks.append({"type": "h2", "raw": s, "text": s[3:]})
-            i += 1
-            continue
-        if s.startswith("# "):
-            blocks.append({"type": "h1", "raw": s, "text": s[2:]})
-            i += 1
-            continue
-        if s.startswith("- ") or re.match(r"^\d+\.\s", s):
-            blocks.append({"type": "list", "raw": lines[i], "text": lines[i]})
-            i += 1
-            continue
-
-        blocks.append({"type": "p", "raw": lines[i], "text": lines[i]})
+    while i < len(lines):
+        first = i
+        typ = kind(lines[i])
         i += 1
+        if not typ:
+            continue
+        s = lines[first].strip()
+        if typ == "code":
+            fence = _MD_FENCE.match(s)[1]
+            while i < len(lines):
+                i += 1
+                closing = lines[i - 1].strip()
+                if len(closing) >= len(fence) and not closing.strip(fence[0]):
+                    break
+        elif typ == "math" and not (len(s) > 4 and s.endswith("$$")):
+            while i < len(lines):
+                i += 1
+                if lines[i - 1].strip().endswith("$$"):
+                    break
+        elif typ == "table":
+            while i < len(lines) and kind(lines[i]) == "table":
+                i += 1
+        elif typ in ("p", "list"):
+            while i < len(lines) and kind(lines[i]) == "p":
+                if typ == "list" and not lines[i][0].isspace():
+                    break
+                i += 1
+        start, end = offsets[first], offsets[i - 1] + len(lines[i - 1])
+        raw = txt[start:end]
+        block = dict(type=typ, raw=raw, text=raw, raw_start=start, raw_end=end,
+                     start_line=first + 1, end_line=i)
+        if typ == "table":
+            block["table"] = parse_table(lines[first:i])
+        elif typ.startswith("h") and typ != "hr":
+            block["text"] = _MD_HEADING.match(s)[2]
+        blocks.append(block)
     return blocks
 
 
@@ -423,7 +427,7 @@ def wrap_block_html(btype, inner_html):
         return f'<div class="md-h1">{inner_html}</div>'
     if btype == "h2":
         return f'<div class="md-h2">{inner_html}</div>'
-    if btype == "h3":
+    if btype in ("h3", "h4", "h5", "h6"):
         return f'<div class="md-h3">{inner_html}</div>'
     if btype == "hr":
         return '<hr class="md-hr" />'
@@ -446,6 +450,9 @@ def render_single_block(blk, wrap_del=False, wrap_ins=False):
         if wrap_ins:
             return f'<div class="md-math math-ins">{esc}</div>'
         return f'<div class="md-math">{esc}</div>'
+    if btype == "code":
+        cls = "diff-del" if wrap_del else "diff-ins" if wrap_ins else ""
+        return f'<pre class="md-code-block {cls}"><code>{html.escape(blk["raw"])}</code></pre>'
     rich = format_rich_html(html.escape(blk["text"]))
     if wrap_del:
         rich = f'<del class="diff-del">{rich}</del>'
@@ -454,14 +461,14 @@ def render_single_block(blk, wrap_del=False, wrap_ins=False):
     return wrap_block_html(btype, rich)
 
 
-def build_chapter_blocks(fid, title, fname, part_id, base_v, target_v, dir_label=""):
+def build_chapter_blocks(fid, title, fname, part_id, base_v, target_v, dir_label="", live_path=None):
     vdir = os.path.join(WORKSPACE, "versions")
-    p_old = os.path.join(vdir, base_v, fname)
-    p_new = os.path.join(vdir, target_v, fname)
-    old_exists = os.path.exists(p_old)
-    new_exists = os.path.exists(p_new)
-    old_txt = open(p_old, encoding="utf-8").read() if old_exists else ""
-    new_txt = open(p_new, encoding="utf-8").read() if new_exists else ""
+    p_old = live_path if base_v == "live" else Path(vdir, base_v, fname)
+    p_new = live_path if target_v == "live" else Path(vdir, target_v, fname)
+    old_exists = bool(p_old and p_old.is_file())
+    new_exists = bool(p_new and p_new.is_file())
+    old_txt = p_old.read_bytes().decode("utf-8") if old_exists else ""
+    new_txt = p_new.read_bytes().decode("utf-8") if new_exists else ""
 
     old_blks = parse_markdown_blocks(old_txt)
     new_blks = parse_markdown_blocks(new_txt)
@@ -524,7 +531,7 @@ def build_chapter_blocks(fid, title, fname, part_id, base_v, target_v, dir_label
                         "inline": inl, "left": ls, "right": rs,
                         "clean": cln, "raw_new": nb["raw"], "raw_old": ob["raw"],
                     })
-                elif ob["type"] == "math" or nb["type"] == "math" or ob["type"] != nb["type"]:
+                elif ob["type"] in ("math", "code") or ob["type"] != nb["type"]:
                     # Different block types or display math: render old & new intact so formulas/tables never shatter
                     tot_del += len(ob["raw"].strip())
                     tot_add += len(nb["raw"].strip())
@@ -572,7 +579,13 @@ def build_chapter_blocks(fid, title, fname, part_id, base_v, target_v, dir_label
                     "clean": rendered_cln, "raw_new": b["raw"], "raw_old": "",
                 })
 
+    # The aligned target side consumes each target block exactly once, in order.
+    targets = iter(new_blks)
+    for block in blocks:
+        if block["kind"] != "del":
+            block["source"] = next(targets)
     return {
+        "etag": etag(new_txt.encode()),
         "fid": fid,
         "title": title,
         "file": f"{dir_label}/{fname}" if dir_label else fname,
@@ -657,18 +670,241 @@ def etag(data):
     return '"' + hashlib.sha256(data).hexdigest() + '"'
 
 
-def atomic_save(path, data):
-    # A reader (including another process) always sees one complete JSON array.
+def atomic_save(path, data, check_disk=None):
+    # Stage on the destination filesystem and recheck edit preconditions before publication.
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         name = Path(tmp.name)
         try:
+            if path.exists():
+                os.fchmod(tmp.fileno(), path.stat().st_mode & 0o777)
             tmp.write(data)
             tmp.flush()
             os.fsync(tmp.fileno())
             tmp.close()
+            if check_disk:
+                check_disk()
             os.replace(name, path)
         finally:
             name.unlink(missing_ok=True)
+
+
+# Source names are always rediscovered on the server. A request supplies an
+# identifier, never a filesystem location or a version directory.
+SOURCE_ROUTES = {"/api/md/source": "chapter", "/api/en/source": "section"}
+EDIT_ROUTES = {"/api/md/edit": "chapter", "/api/en/edit": "section"}
+_FILE_LOCKS = {}
+_LOCK_GUARD = threading.Lock()
+_FAILED_SPANS = {}
+CONFLICT = "文件已被外部修改，已保留你的草稿，请刷新后再应用或覆盖"
+
+
+def source_lock(path):
+    with _LOCK_GUARD:
+        return _FILE_LOCKS.setdefault(path, threading.Lock())
+
+
+def live_path(root, name, suffixes):
+    relative = Path(name)
+    if (relative.is_absolute() or ".." in relative.parts or relative.suffix.lower() not in suffixes
+            or relative.as_posix() != name or "\\" in name):
+        raise ValueError("Invalid source filename")
+    root = Path(root).resolve(strict=True)
+    path = root / relative
+    resolved = path.resolve(strict=True)
+    if resolved != path or not resolved.is_relative_to(root) or not resolved.is_file():
+        raise PermissionError("Source must be a regular, non-symlinked project file")
+    workspace = Path(WORKSPACE).resolve()
+    if any(resolved.is_relative_to((workspace / folder).resolve()) for folder in ("versions", "en_versions")):
+        raise PermissionError("Snapshots are read-only")
+    return resolved
+
+
+def writable(path):
+    return all(p.stat().st_mode & 0o222 and os.access(p, os.W_OK) for p in (path, path.parent))
+
+
+def source_files(key, cfg=None):
+    cfg = load_config() if cfg is None else cfg
+    if key == "chapter":
+        if not cfg.get("source_dir"):
+            return {}
+        root = Path(WORKSPACE) / Path(cfg["source_dir"]).expanduser()
+        entries = {ch["id"]: ch["file"] for ch in cfg.get("chapters", [])}
+        suffixes = (".md", ".markdown")
+    else:
+        if not editable_main():
+            return {}
+        root = PAPER_DIR
+        entries = latex_diff.section_files(root, MAIN_TEX)
+        suffixes = (".tex",)
+    result = {}
+    for ident, name in entries.items():
+        try:
+            path = live_path(root, name, suffixes)
+        except (OSError, ValueError, RuntimeError):
+            continue  # An unavailable file must not make historical review unusable.
+        result[ident] = (name, path)
+    return result
+
+
+def find_source(key, ident):
+    if not isinstance(ident, str) or not ident:
+        raise ValueError(f"Missing {key}")
+    files = source_files(key)
+    matches = [(uid, name, path) for uid, (name, path) in files.items() if ident in (uid, name)]
+    if len(matches) != 1:
+        raise FileNotFoundError("Unknown or unavailable live source")
+    return matches[0]
+
+
+def edit_anchor(block, raw, file_etag):
+    if not block:
+        return None
+    return dict(**edit_span(block), raw=raw, etag=file_etag)
+
+
+def edit_span(block):
+    return {k: block[k] for k in ("raw_start", "raw_end", "start_line", "end_line")}
+
+
+def source_blocks_for_edit(key, name, text):
+    if key == "chapter":
+        for b in parse_markdown_blocks(text):
+            yield dict(kind=b["type"], raw=b["raw"], **edit_span(b))
+    else:
+        try:
+            for b in latex_diff.section_blocks(text, name == MAIN_TEX):
+                yield dict(kind=b.kind, raw=b.raw, **b.span())
+        except ValueError:
+            # An unfinished TeX group can still be fixed with the full-file editor.
+            return
+
+
+def source_data(key, source, data):
+    uid, name, path = source
+    content = data.decode("utf-8")
+    return {key: uid, "file": name, "etag": etag(data), "content": content,
+            "writable": writable(path), "blocks": list(source_blocks_for_edit(key, name, content))}
+
+
+class SourceConflict(Exception):
+    pass
+
+
+def patch_source(key, name, path, data, payload):
+    """All offsets are Unicode character offsets, never browser UTF-16 indices."""
+    text = data.decode("utf-8")
+    replacement = payload.get("content")
+    if not isinstance(replacement, str):
+        raise ValueError("Expected string content")
+    coords = ("raw_start", "raw_end", "start_line", "end_line")
+    partial = any(k in payload for k in (*coords, "expected_block_text"))
+    mode = payload.get("mode", "block" if partial else "file")
+    if mode == "file" and not partial:
+        return replacement.encode(), None
+    if mode != "block" or not isinstance(payload.get("expected_block_text"), str):
+        raise ValueError("A block edit requires its exact expected_block_text")
+    keys = [k for k in coords if k in payload]
+    if (not (set(coords[:2]) <= set(keys) or (key == "chapter" and set(coords[2:]) <= set(keys)))
+            or any(type(payload[k]) is not int for k in keys)):
+        raise ValueError("Incomplete or invalid block coordinates")
+    # After a bad TeX edit the parser may no longer recognize the original block.
+    # Permit only the last saved range at that exact revision for a repair.
+    failed = _FAILED_SPANS.get(path)
+    if failed and failed == (etag(data), payload.get("raw_start"), payload.get("raw_end")):
+        _, start, end = failed
+    else:
+        matches = [b for b in source_blocks_for_edit(key, name, text)
+                   if all(b[k] == payload[k] for k in keys)]
+        if len(matches) != 1:
+            raise SourceConflict
+        start, end = matches[0]["raw_start"], matches[0]["raw_end"]
+    if text[start:end] != payload["expected_block_text"]:
+        raise SourceConflict
+    new_data = (text[:start] + replacement + text[end:]).encode()
+    return new_data, (start, start + len(replacement))
+
+
+def save_source(key, payload, expected):
+    uid, name, path = source = find_source(key, payload.get(key))
+    rebuild = payload.get("rebuild", False)
+    if type(rebuild) is not bool or (rebuild and (key != "section" or not can_rebuild())):
+        raise ValueError("A live LaTeX build is unavailable for this source")
+    # Serialize every TeX write with builds and snapshots, including save-only edits.
+    with BUILD_LOCK if key == "section" else nullcontext(), source_lock(path):
+        def current():
+            if find_source(key, uid) != source or not writable(path):
+                raise PermissionError("Live source unavailable or read-only")
+            return path.read_bytes()
+
+        try:
+            data = current()
+            if expected != etag(data):
+                raise SourceConflict
+            updated, span = patch_source(key, name, path, data, payload)
+
+            def check_disk():
+                if current() != data:
+                    raise SourceConflict
+
+            atomic_save(path, updated, check_disk)
+        except SourceConflict:
+            return 412, dict(ok=False, saved=False, error=CONFLICT, **source_data(key, source, current()))
+        _FAILED_SPANS.pop(path, None)
+        result = dict(ok=True, saved=True, etag=etag(updated), file=name)
+        if rebuild:
+            report = rebuild_latex_pdf()
+            report["pages"] = report.get("meta", {}).get("pages")
+            result["build"] = report
+            if not report["ok"] and span:
+                _FAILED_SPANS[path] = (result["etag"], *span)
+                result.update(raw_start=span[0], raw_end=span[1])
+        return 200, result
+
+
+def next_md_version(versions):
+    return "v" + str(1 + max((int(v[1:]) for v in versions if re.fullmatch(r"v[0-9]+", v)), default=0))
+
+
+def snapshot_markdown(label=None):
+    """Stage all chapters together and publish the config only after the directory exists."""
+    workspace = Path(WORKSPACE).resolve()
+    root = workspace / "versions"
+    root.mkdir(exist_ok=True)
+    if root.is_symlink() or not root.is_dir():
+        raise PermissionError("Invalid versions directory")
+    if label is not None and not isinstance(label, str):
+        raise ValueError("Expected a string label")
+    with latex_diff._locked(root), ExitStack() as locks:
+        config_path = workspace / "review_config.json"
+        original = config_path.read_bytes()
+        cfg = json.loads(original)
+        files = source_files("chapter", cfg)
+        if not files or len(files) != len(cfg["chapters"]):
+            raise ValueError("Cannot snapshot an incomplete manuscript")
+        for path in sorted({path for _, path in files.values()}):
+            locks.enter_context(source_lock(path))
+        version = next_md_version(p.name for p in root.iterdir())
+        title = label or f"{version} · Markdown Snapshot"
+        cfg.setdefault("version_labels", {})[version] = title
+        with tempfile.TemporaryDirectory(dir=root, prefix=".snapshot-") as scratch:
+            staged = Path(scratch) / version
+            for uid, (name, path) in files.items():
+                if find_source("chapter", uid) != (uid, name, path):
+                    raise ValueError("Chapter list changed during snapshot")
+                dest = staged / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(path.read_bytes())
+            final = root / version
+            staged.rename(final)
+            try:
+                if config_path.read_bytes() != original:
+                    raise ValueError("Workspace configuration changed during snapshot")
+                atomic_save(config_path, (json.dumps(cfg, ensure_ascii=False, indent=2) + "\n").encode())
+            except BaseException:
+                final.rename(staged)
+                raise
+        return dict(id=version, label=title)
 
 
 def valid_rect(rect):
@@ -720,8 +956,18 @@ def has_source():
     return PAPER_DIR is not None and (PAPER_DIR / MAIN_TEX).is_file()
 
 
+def editable_main():
+    if not has_source():
+        return False
+    try:
+        live_path(PAPER_DIR, MAIN_TEX, (".tex",))
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return True
+
+
 def can_rebuild():
-    return has_source() and PDF_PATH in (PAPER_DIR / "main.pdf", PAPER_DIR / Path(MAIN_TEX).with_suffix(".pdf"))
+    return editable_main() and PDF_PATH in (PAPER_DIR / "main.pdf", PAPER_DIR / Path(MAIN_TEX).with_suffix(".pdf"))
 
 
 def latex_versions():
@@ -813,8 +1059,10 @@ def rebuild_latex_pdf():
         log = latex_diff.rebuild_pdf(WORKSPACE, PAPER_DIR, MAIN_TEX, PDF_PATH)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return latex_diff.build_error(exc)
+    # TeX Live reports the count even when Poppler's pdfinfo is unavailable.
+    pages = re.search(r"Output written on .*?\((\d+) pages?[,\)]", log, re.S)
     return {
-        "ok": True, "meta": get_pdf_meta(),
+        "ok": True, "meta": get_pdf_meta(pages=int(pages[1]) if pages else None),
         "overfull_hbox": log.count("Overfull \\hbox"),
         "undefined_refs": len(re.findall(r"LaTeX Warning: Reference .* undefined", log)),
         "undefined_cites": len(re.findall(r"LaTeX Warning: Citation .* undefined", log)),
@@ -833,11 +1081,26 @@ window.addEventListener('storage', ({key, newValue}) => {
 """
 
 
-def studio_switch(active):
+def tab_labels(cfg):
+    """Return HTML-safe labels for the switcher and browser titles, in route order."""
+    custom = cfg.get("tab_labels")
+    if not isinstance(custom, dict):
+        custom = {}
+    labels = {}
+    for path, key, default in (("/", "md", "Markdown"), ("/en", "latex", "LaTeX"), ("/pdf", "pdf", "PDF")):
+        value = custom.get(key)
+        label = value.strip() if isinstance(value, str) else ""
+        labels[path] = html.escape(label or default)
+    return labels
+
+
+def studio_switch(active, labels=None):
     if not PAPER_DIR and not PDF_PATH:
         return ""
+    if labels is None:
+        labels = tab_labels(load_config())
     tabs = []
-    for path, name in (("/", "Markdown"), ("/en", "LaTeX Diff"), ("/pdf", "PDF")):
+    for path, name in labels.items():
         current = ' data-active="true" aria-current="page"' if active == path else ""
         tabs.append(f'<a class="tone-seg-item tone-pressable" href="{path}"{current}>{name}</a>')
     return '<nav class="tone-seg studio-switch" aria-label="视图切换">' + "".join(tabs) + "</nav>"
@@ -1015,6 +1278,404 @@ aside.margin-rail { transition:none; }
   .view-sbs { overflow-x:auto; }
   table.sbs { min-width:680px; }
 }
+"""
+
+
+EDIT_STYLE = """
+.md-code-block { white-space:pre-wrap; overflow-wrap:anywhere; margin:0; font:13px/1.65 var(--tone-font-mono); }
+.chap-hdr .file-edit { height:28px; font-size:12px; padding:0 10px; margin-left:auto; }
+.para .edit-trigger, .sbs-cell .edit-trigger {
+  position:absolute; top:6px; right:35px; z-index:3; opacity:0; transition:opacity .12s;
+  height:26px; padding:0 7px; font-size:12px; color:var(--tone-ink-secondary); }
+:is(.para,.sbs-cell):hover .edit-trigger, .edit-trigger:focus-visible { opacity:1; }
+@media (hover:none) { .para .edit-trigger, .sbs-cell .edit-trigger { opacity:1; } }
+:is(.role-table,.role-table-full) .edit-trigger, .para.role-table .edit-trigger { top:0; }
+:is(.para,.sbs-cell):has(.edit-trigger) .md-table-tools { right:90px; }
+:is(.para,.sbs-cell):has(.edit-trigger):has(.has-annot-dot) .md-table-tools { right:130px; }
+:is(.role-table,.role-table-full) .has-annot-dot, .para.role-table .has-annot-dot { right:84px; }
+.sbs-row:not(.role-table,.role-table-full) .sbs-cell:has(.edit-trigger),
+.para:not(.role-table):has(.edit-trigger) { padding-right:82px; }
+#md-snapshot { white-space:nowrap; }
+#md-versions { max-height:75vh; overflow:auto; }
+.edit-panel {
+  color:var(--tone-ink); background:var(--tone-bg-surface); border:1px solid var(--tone-border-control);
+  box-shadow:var(--tone-shadow-card); padding:14px; margin:8px 0 14px; border-radius:14px;
+  font:13px/1.55 var(--tone-font-sans); text-align:left; min-width:0; overflow-wrap:anywhere; }
+.edit-panel[hidden], .edit-panel [hidden] { display:none !important; }
+dialog.edit-panel { margin:auto; width:min(900px,94vw); max-height:92dvh; padding:20px; }
+dialog.edit-panel::backdrop { background:var(--tone-scrim); backdrop-filter:blur(3px); }
+.edit-head, .edit-foot { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.edit-head strong { font-weight:600; font-size:14px; }
+.edit-file, .edit-keys { color:var(--tone-ink-muted); font-size:12px; }
+.edit-keys { margin-right:auto; }
+.edit-hint { color:var(--tone-ink-secondary); margin-top:3px; }
+.edit-panel .edit-body { position:relative; margin:12px 0; overflow:hidden; border-radius:9px;
+  background:var(--tone-bg-input); border:1px solid var(--tone-border-control); }
+.edit-panel .edit-body:focus-within { border-color:var(--tone-accent); box-shadow:var(--tone-shadow-focus); }
+.edit-panel textarea, .edit-mirror {
+  display:block; width:100%; padding:12px 14px 12px 56px; font:14px/23px var(--tone-font-mono);
+  tab-size:4; white-space:pre-wrap; overflow-wrap:break-word; word-break:normal;
+  text-align:left; letter-spacing:normal; border:0; margin:0; box-sizing:border-box; }
+.edit-panel textarea { min-height:95px; max-height:46vh; color:var(--tone-ink); background:transparent;
+  outline:none; resize:none; overflow-y:auto; }
+dialog.edit-panel textarea { min-height:42vh; max-height:59vh; }
+.edit-mirror { position:absolute; left:0; top:0; color:transparent; pointer-events:none; user-select:none; }
+.edit-mirror div { position:relative; min-height:23px; }
+.edit-mirror div:before { content:attr(data-line); position:absolute; left:-55px; top:0; width:42px;
+  font-size:11.5px; color:var(--tone-ink-muted); text-align:right; font-variant-numeric:tabular-nums; }
+.edit-error { margin:10px 0; color:var(--tone-danger-ink); font-weight:550; }
+.edit-panel details { margin:8px 0; }
+.edit-panel summary { cursor:pointer; }
+.edit-panel pre { padding:10px; background:var(--tone-bg-subtle); white-space:pre-wrap; max-height:22vh;
+  overflow:auto; font:12px/1.6 var(--tone-font-mono); }
+.edit-panel button:disabled { cursor:wait; opacity:.6; }
+.editing-source { outline:1px solid var(--tone-border-control); outline-offset:1px; }
+.edit-row > td[colspan] { padding:0 !important; }
+#toast.show:has(a) { pointer-events:auto; }
+#toast a { color:var(--tone-ink); margin-left:10px; text-decoration:underline; }
+@media(max-width:720px) { .edit-keys { display:none; } .edit-panel { padding:10px; } }
+"""
+
+
+EDIT_TEMPLATE = """
+<template id="edit-template">
+  <div class="edit-head"><strong id="edit-title"></strong><span class="edit-file"></span></div>
+  <div class="edit-hint"></div>
+  <div class="edit-body">
+    <div class="edit-mirror" aria-hidden="true"></div>
+    <textarea id="source-input" aria-labelledby="edit-title" spellcheck="false" autocorrect="off"
+      autocapitalize="off" autocomplete="off" rows="3"></textarea>
+  </div>
+  <div class="edit-error" role="alert" hidden></div>
+  <details hidden><summary></summary><pre></pre></details>
+  <div class="edit-foot">
+    <span class="edit-keys"></span>
+    <button type="button" class="tone-btn" data-variant="ghost" id="edit-cancel">取消</button>
+    <button type="button" class="tone-btn" data-variant="secondary" id="edit-merge" hidden>载入最新文件并保留草稿</button>
+    <button type="button" class="tone-btn" data-variant="primary" id="edit-save">保存</button>
+    <button type="button" class="tone-btn" data-variant="primary" id="edit-build" hidden>保存并重编 PDF</button>
+  </div>
+</template>
+"""
+
+
+# Keep full-file serialization and parsing of large conflict responses off the UI thread.
+EDIT_WORKER = b"""
+self.onmessage = async ({data: {isLatex, revision, payload}}) => {
+  try {
+    const response = await fetch(isLatex ? '/api/en/edit' : '/api/md/edit', {
+      method:'POST', headers:{'Content-Type':'application/json','If-Match':revision},
+      body:JSON.stringify(payload)
+    });
+    self.postMessage({status:response.status, result:await response.json()});
+  } catch (error) {
+    self.postMessage({error:error.message});
+  }
+};
+"""
+
+
+EDIT_CLIENT = r"""
+(() => {
+  const $ = id => document.getElementById(id);
+  const kind = isLatex ? 'section' : 'chapter';
+  const api = isLatex ? '/api/en/' : '/api/md/';
+  const route = isLatex ? '/en' : '/';
+  const base = $('sel-base').value, target = $('sel-target').value;
+  const from = target === 'live' ? base : target;
+  const fullLabel = isLatex ? '编辑整节 .tex' : '编辑整章';
+  const hint = target === 'live' ? '修改实时工作稿，历史快照保持不变' :
+    (isLatex ? '将修改实时 .tex 并切至 ' : '编辑将修改实时工作稿并切至 ') + from + ' → live';
+  const storageKey = 'prs_edit_return_' + kind;
+  let editor, opening = false;
+
+  // Only navigation state crosses the reload. Never store manuscript text in browser storage.
+  function refresh(state, a = from, b = 'live') {
+    const url = route + '?' + new URLSearchParams({base:a, target:b});
+    sessionStorage.setItem(storageKey, JSON.stringify({...state, url}));
+    editor = null;
+    location.assign(url);
+  }
+  function restore() {
+    const state = JSON.parse(sessionStorage.getItem(storageKey) || 'null');
+    sessionStorage.removeItem(storageKey);
+    if (!state || state.url !== location.pathname + location.search) return;
+    const {pid, chapter, top, scroll, message, pdf} = state;
+    const position = () => {
+      const anchor = pid ? getVisibleAnchor(pid) : $(chapter);
+      window.scrollTo({top:anchor ? scrollY + anchor.getBoundingClientRect().top - top : scroll || 0,
+        behavior:'instant'});
+    };
+    requestAnimationFrame(position);
+    document.fonts.ready.then(position);
+    showToast(message);
+    if (pdf) {
+      clearTimeout(toastTimer);
+      const redline = '/pdf?' + new URLSearchParams({mode:'redline', base, target:'live'});
+      for (const [url, label] of [['/pdf','查看 PDF'],[redline,'红线 Diff']]) {
+        const link = document.createElement('a');
+        link.href = url;
+        link.textContent = label;
+        $('toast-msg').append(link);
+      }
+      toastTimer = setTimeout(() => $('toast').classList.remove('show'), 10000);
+    }
+  }
+  restore();
+
+  // Only one editor and one outstanding save per page.
+  let saveWorker;
+  function postEdit(payload, revision) {
+    return new Promise((resolve, reject) => {
+      saveWorker ||= new Worker('/assets/edit-worker.js');
+      saveWorker.onmessage = ({data}) => data.error ? reject(new Error(data.error)) : resolve(data);
+      saveWorker.onerror = () => {
+        saveWorker.terminate();
+        saveWorker = null;
+        reject(new Error('无法启动保存服务，请重试'));
+      };
+      saveWorker.postMessage({isLatex, revision, payload});
+    });
+  }
+
+  function available() {
+    if (!editor && !opening) return true;
+    editor?.input.focus();
+    showToast('请先保存或取消当前编辑');
+    return false;
+  }
+  if (EDIT.next_version) {
+    const button = document.createElement('button');
+    button.className = 'tone-btn';
+    button.id = 'md-snapshot';
+    button.dataset.variant = 'secondary';
+    button.textContent = '保存快照 (' + EDIT.next_version + ')';
+    button.title = '保存当前工作稿的全部章节';
+    const compact = matchMedia('(max-width: 1160px)');
+    const place = () => compact.matches ? $('md-versions').append(button) : $('md-pair').after(button);
+    compact.addEventListener('change', place);
+    place();
+    button.onclick = async () => {
+      if (!available()) return;
+      button.disabled = true;
+      try {
+        const response = await fetch('/api/md/snapshot', {
+          method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error);
+        const id = result.version.id;
+        const prior = [...$('sel-target').options].map(o => o.value).filter(v => v !== 'live').at(-1);
+        refresh({message:'已保存快照 ' + id,scroll:scrollY}, prior || id, id);
+      } catch (e) { showToast(e.message); button.disabled = false; }
+    };
+  }
+
+  function editButton(section, anchor) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'tone-btn ' + (anchor ? 'edit-trigger' : 'file-edit');
+    button.dataset.variant = 'secondary';
+    button.title = hint;
+    button.textContent = anchor ? '编辑' : fullLabel;
+    button.onclick = () => openEditor(section, anchor, button);
+    return button;
+  }
+  for (const section of document.querySelectorAll('section.chap')) {
+    if (!EDIT.files.includes(section.id)) continue;
+    const header = section.querySelector('.chap-hdr');
+    header.querySelector('.chap-hdr-right').before(editButton(section));
+    for (const note of section.querySelectorAll('.note-trigger')) {
+      note.after(editButton(section, note.closest('[data-kind]')));
+    }
+  }
+
+  function matchBlock(source, anchor) {
+    const ref = META[anchor.dataset.pid]?.edit;
+    if (!ref) return;
+    // Repeated identical paragraphs are safe only in the exact revision displayed.
+    if (source.etag !== ref.etag) {
+      const matching = Object.values(META).filter(m => m.chapter === source[kind] && m.edit?.raw === ref.raw);
+      if (matching.length !== 1) return;
+    }
+    const matches = source.blocks.filter(b => b.raw === ref.raw &&
+      (source.etag !== ref.etag || (b.raw_start === ref.raw_start && b.raw_end === ref.raw_end)));
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  async function openEditor(section, anchor, button) {
+    if (!available()) return;
+    opening = true;
+    try {
+      const response = await fetch(api + 'source?' + new URLSearchParams({[kind]:section.id}), {cache:'no-store'});
+      const source = await response.json();
+      if (!response.ok || !source.writable) throw new Error(source.error || '实时文件不可写');
+      const block = anchor && matchBlock(source, anchor);
+      const warning = anchor && !block ? '无法唯一定位该段落，已打开最新完整文件。' : '';
+      mount(section, block ? anchor : null, button, source, block, warning);
+    } catch (e) { showToast(e.message); }
+    finally { opening = false; }
+  }
+
+  function mount(section, anchor, button, source, block, warning, draft) {
+    const panel = document.createElement(anchor ? 'div' : 'dialog');
+    panel.className = 'edit-panel';
+    panel.setAttribute('aria-labelledby','edit-title');
+    panel.append($('edit-template').content.cloneNode(true));
+    let host = panel;
+    if (!anchor) {
+      document.body.append(panel);
+      panel.showModal();
+    } else {
+      if (anchor.tagName === 'TR') {
+        host = document.createElement('tr');
+        host.className = 'edit-row';
+        const cell = host.insertCell();
+        cell.colSpan = 2;
+        cell.append(panel);
+      }
+      anchor.after(host);
+      anchor.classList.add('editing-source');
+    }
+    const input = $('source-input'), save = $('edit-save'), build = $('edit-build');
+    const cancel = $('edit-cancel'), merge = $('edit-merge');
+    const error = panel.querySelector('.edit-error'), details = panel.querySelector('details');
+    const mirror = panel.querySelector('.edit-mirror');
+    const start = block?.start_line || 1;
+    const top = (anchor || section).getBoundingClientRect().top;
+    const scroll = scrollY;
+    const raw = block ? block.raw : source.content;
+    const newline = (raw.match(/\r\n?|\n/) || source.content.match(/\r\n?|\n/))?.[0] || '\n';
+    const state = editor = {input, busy:false, dirty:draft != null};
+    input.value = raw;
+    let original = input.value, revision = source.etag, conflict;
+    $('edit-title').textContent = anchor ? (isLatex ? '编辑 LaTeX' : '编辑 Markdown') : fullLabel;
+    panel.querySelector('.edit-file').textContent = source.file + (block ? ' · L' + start + '–' + block.end_line : '');
+    panel.querySelector('.edit-hint').textContent = warning + hint;
+    panel.querySelector('.edit-keys').textContent = '⌘↵ 保存' + (EDIT.rebuild ? ' · ⇧⌘↵ 重编 PDF' : '') + ' · Esc 取消';
+    build.hidden = !EDIT.rebuild;
+    if (EDIT.rebuild) save.dataset.variant = 'secondary';
+
+    function inspect(label, text) {
+      details.querySelector('summary').textContent = label;
+      details.querySelector('pre').textContent = text;
+      details.hidden = false;
+      details.open = true;
+    }
+    if (draft != null) inspect('之前的草稿 · 请对照上方最新文件手动合并', draft);
+    function resize() {
+      const y = input.scrollTop;
+      input.style.height = 'auto';
+      input.style.height = input.scrollHeight + 'px';
+      input.scrollTop = y;
+      mirror.style.width = input.clientWidth + 'px';
+      mirror.replaceChildren(...input.value.split('\n').map((line, i) => {
+        const row = document.createElement('div');
+        row.dataset.line = start+i;
+        row.textContent = line;
+        return row;
+      }));
+      mirror.style.transform = 'translateY(' + -input.scrollTop + 'px)';
+    }
+    input.onscroll = () => mirror.style.transform = 'translateY(' + -input.scrollTop + 'px)';
+    input.oninput = () => { state.dirty = input.value !== original || draft != null; resize(); };
+    const observer = new ResizeObserver(resize);
+    observer.observe(panel);
+    resize();
+    bubble.style.display = 'none';
+    if (anchor && panel.getBoundingClientRect().bottom > innerHeight - 16) {
+      panel.scrollIntoView({block:'center', behavior:'instant'});
+    }
+    input.focus({preventScroll:true});
+    input.setSelectionRange(0,0);
+
+    function close() {
+      if (state.busy) return;
+      observer.disconnect();
+      if (!anchor) panel.close();
+      host.remove();
+      anchor?.classList.remove('editing-source');
+      editor = null;
+      button.focus({preventScroll:true});
+    }
+    cancel.onclick = close;
+    panel.oncancel = e => { e.preventDefault(); close(); };
+    merge.onclick = () => {
+      const unsaved = input.value;
+      close();
+      mount(section, null, button, conflict, null, '已载入磁盘版本。', unsaved);
+    };
+
+    async function submit(rebuild) {
+      if (state.busy || conflict) return;
+      state.busy = input.readOnly = save.disabled = build.disabled = cancel.disabled = true;
+      const action = rebuild ? build : save, label = action.textContent;
+      action.textContent = rebuild ? '编译中…' : '保存中…';
+      error.hidden = true;
+      const content = input.value === original ? (block?.raw ?? source.content) :
+        input.value.replace(/\n/g, newline);
+      const payload = {[kind]:section.id, content, rebuild, mode:block ? 'block' : 'file'};
+      if (block) Object.assign(payload, {raw_start:block.raw_start, raw_end:block.raw_end,
+                                          expected_block_text:block.raw});
+      if (block && !isLatex) Object.assign(payload, {start_line:block.start_line, end_line:block.end_line});
+      try {
+        const {status, result} = await postEdit(payload, revision);
+        if (status === 412) {
+          conflict = result;
+          inspect('当前磁盘内容 · 草稿仍在上方', result.content);
+          save.hidden = build.hidden = true;
+          merge.hidden = false;
+        }
+        if (status !== 200 || !result.saved) throw new Error(result.error || '保存失败');
+        const report = result.build;
+        if (report && !report.ok) {
+          // The source write succeeded. A correction must use its new revision and range.
+          revision = result.etag;
+          if (block) Object.assign(block, {raw:content, raw_start:result.raw_start, raw_end:result.raw_end});
+          else source.content = content;
+          original = input.value;
+          state.dirty = false;
+          inspect('LaTeX 编译日志', report.log || report.error);
+          throw new Error('源码已保存，PDF 编译失败。上次成功的 PDF 已保留，请修正后重试。');
+        }
+        const message = report ? '已保存并重编 PDF · ' + (report.pages || '?') + ' 页 · Overfull ' +
+          report.overfull_hbox : '已保存实时工作稿';
+        refresh({pid:anchor?.dataset.pid, chapter:section.id, scroll, top, message, pdf:!!report});
+      } catch (e) {
+        error.hidden = false;
+        error.textContent = e.message;
+        error.scrollIntoView({block:'nearest'});
+      } finally {
+        state.busy = input.readOnly = save.disabled = build.disabled = cancel.disabled = false;
+        action.textContent = label;
+      }
+    }
+    save.onclick = () => submit(false);
+    build.onclick = () => submit(true);
+    panel.onkeydown = e => {
+      if (e.isComposing) return;
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        submit(EDIT.rebuild && e.shiftKey);
+      }
+    };
+  }
+
+  window.addEventListener('beforeunload', e => {
+    if (!editor?.dirty && !editor?.busy) return;
+    e.preventDefault();
+    e.returnValue = '';
+  });
+  document.addEventListener('click', e => {
+    if (!editor || e.target.closest('.edit-panel')) return;
+    if (e.target.closest('.topbar, .note-trigger, .has-annot-dot, .margin-card, .nav-item')) {
+      e.preventDefault();
+      e.stopPropagation();
+      available();
+    }
+  }, true);
+})();
 """
 
 
@@ -1456,6 +2117,20 @@ MD_CLIENT = r"""
     mark(pid);
     highlightTimer = setTimeout(() => mark(null), 1700);
   }
+  // Block IDs are positional. Follow a uniquely identifiable preview after an
+  // insertion without changing the annotation stored for the original pair.
+  function notePid(note) {
+    for (const side of ['new', 'old']) {
+      const preview = note['para_' + side + '_preview'];
+      if (!preview) continue;
+      const key = 'raw_' + side;
+      if (META[note.pid]?.[key] === preview) return note.pid;
+      const matches = Object.keys(META).filter(pid =>
+        META[pid].chapter === note.chapter && META[pid][key] === preview);
+      if (matches.length === 1) return matches[0];
+    }
+    return note.pid;
+  }
   function jumpNote(a) {
     if (!inPair(a)) {
       const params = new URLSearchParams({base:a.base_version || base, target:a.target_version || target});
@@ -1463,9 +2138,10 @@ MD_CLIENT = r"""
       return;
     }
     window.toggleDrawer(false);
-    if (!getVisibleAnchor(a.pid) && only && mode !== 'clean') window.toggleOnlyChanges(false);
-    if (!getVisibleAnchor(a.pid) && mode === 'clean') window.setMode('inline');
-    pointTo(a.pid, getVisibleAnchor(a.pid));
+    const pid = notePid(a);
+    if (!getVisibleAnchor(pid) && only && mode !== 'clean') window.toggleOnlyChanges(false);
+    if (!getVisibleAnchor(pid) && mode === 'clean') window.setMode('inline');
+    pointTo(pid, getVisibleAnchor(pid));
   }
   function showCards(pid) {
     const card = all('.margin-card',rail).find(el => el.dataset.pid === pid);
@@ -1489,7 +2165,7 @@ MD_CLIENT = r"""
     const card = document.createElement('article');
     card.className = (margin ? 'margin-card' : 'drawer-item') + (a.resolved ? ' md-resolved' : '');
     card.dataset.id = a.id;
-    card.dataset.pid = a.pid;
+    card.dataset.pid = inPair(a) ? notePid(a) : a.pid;
     card.tabIndex = 0;
     card.innerHTML = `
       <div class="md-context"><span></span><span class="tone-tabular"></span></div>
@@ -1513,7 +2189,7 @@ MD_CLIENT = r"""
     else quote.remove();
     card.querySelector('.annot-text').textContent = a.comment || '';
     if (margin) {
-      card.onpointerenter = () => mark(a.pid);
+      card.onpointerenter = () => mark(card.dataset.pid);
       card.onpointerleave = () => mark(null);
     }
     card.onkeydown = e => { if (e.target === card && e.key === 'Enter') jumpNote(a); };
@@ -1535,9 +2211,12 @@ MD_CLIENT = r"""
 
   function renderNotes() {
     const list = ANNOTATIONS.filter(matches);
-    const attached = list.filter(a => inPair(a) && Object.hasOwn(META, a.pid));
+    const attached = list.filter(a => inPair(a) && Object.hasOwn(META, notePid(a)));
     const counts = new Map(), chapters = new Map();
-    for (const note of attached) counts.set(note.pid, (counts.get(note.pid) || 0) + 1);
+    for (const note of attached) {
+      const pid = notePid(note);
+      counts.set(pid, (counts.get(pid) || 0) + 1);
+    }
     for (const note of ANNOTATIONS.filter(inPair)) {
       if (!note.resolved) chapters.set(note.chapter, (chapters.get(note.chapter) || 0) + 1);
     }
@@ -1739,10 +2418,10 @@ def source_blocks(section):
     raw = [dict(block["raw"]) for block in blocks]
     for side, source in section["raw"].items():
         pos, last = 0, None
-        for item in raw:
-            text = item[side]
-            if text:
-                pos_end = source.index(text, pos) + len(text)
+        for item, block in zip(raw, blocks):
+            span = block["spans"][side]
+            if span:
+                pos_end = span["raw_end"]
                 item[side] = source[pos:pos_end].strip("\r\n")
                 pos, last = pos_end, item
         if last is not None:
@@ -1788,6 +2467,7 @@ def latex_section(section, base, target, labels, metadata):
              f'<span class="stat-delta stat-del">−{section["deleted"]}</span>')
     rows, inline, clean = [], [], []
     changed = False
+    target_etag = etag(section["raw"]["right"].encode())
     for block, src in zip(section["blocks"], source_blocks(section)):
         pid = block["id"]
         kind = {"insert": "ins", "delete": "del", "replace": "mod", "equal": "eq"}[block["status"]]
@@ -1798,7 +2478,8 @@ def latex_section(section, base, target, labels, metadata):
         attrs = f'data-pid="{pid}" data-kind="{kind}"'
         metadata[pid] = dict(chapter=chapter, chapter_title=section["title"], file=section["file"],
                              part=block["kind"], base_version=base, target_version=target,
-                             raw_new=src["right"][:320], raw_old=src["left"][:320])
+                             raw_new=src["right"][:320], raw_old=src["left"][:320],
+                             edit=edit_anchor(block["spans"]["right"], block["raw"]["right"], target_etag))
         trigger = (f'<button class="note-trigger tone-pressable" title="添加批注" '
                    f'onclick="openComposer(\'{pid}\', \'\')">{ICON_MSG}</button>')
         left, right, both, new = source_diff(src["left"], src["right"])
@@ -1885,18 +2566,26 @@ def render_en_html(query):
     return render_html(base, target, list(labels), diff, labels)
 
 
-def render_html(base_v, target_v, all_vs, diff=None, labels=None):
+def render_html(base_v, target_v, all_vs, diff=None, labels=None, sources=None):
     cfg = load_config(WORKSPACE)
     doc_title = cfg.get("title", "Paper Review Studio")
     dir_label = cfg.get("source_dir_label", "")
     latex = diff is not None
     route = "/en" if latex else "/"
-    switcher = studio_switch(route)
+    tabs = tab_labels(cfg)
+    switcher = studio_switch(route, tabs)
     mobile = f'<div class="studio-mobile">{switcher}</div>' if switcher else ""
     tags = EN_TAGS if latex else MD_TAGS
     chips = "".join(f'<button type="button" class="tag-chip tone-pressable" data-tag="{t}">{t}</button>'
                     for t in tags)
     vlabels = labels if latex else cfg.get("version_labels", {})
+    if sources is None:
+        sources = source_files("section" if latex else "chapter", cfg)
+    editable = [uid for uid, (_, path) in sources.items() if writable(path)]
+    if not latex:
+        vlabels = {**vlabels, "live": "live (当前工作稿)"}
+    edit_config = dict(files=editable, rebuild=latex and can_rebuild(),
+                       next_version=next_md_version(all_vs) if not latex and editable else None)
     meta_map, nav_items, sec_html = {}, [], []
     chapters = []
     if latex:
@@ -1910,7 +2599,7 @@ def render_html(base_v, target_v, all_vs, diff=None, labels=None):
     else:
         chapters = [
             build_chapter_blocks(c["id"], c["title"], c["file"], c.get("part", "part1"),
-                                 base_v, target_v, dir_label)
+                                 base_v, target_v, dir_label, sources.get(c["id"], (None, None))[1])
             for c in cfg.get("chapters", [])
         ]
         sum_add = sum(c["added"] for c in chapters)
@@ -1981,6 +2670,7 @@ def render_html(base_v, target_v, all_vs, diff=None, labels=None):
                 "target_version": target_v,
                 "raw_new": b["raw_new"][:300],
                 "raw_old": b["raw_old"][:300],
+                "edit": edit_anchor(b.get("source"), b["raw_new"], ch["etag"]),
             }
             role_cls = f"role-{role}"
             inl_parts.append(
@@ -2055,13 +2745,14 @@ def render_html(base_v, target_v, all_vs, diff=None, labels=None):
         </section>
         ''')
 
+    edit_json = json.dumps(edit_config, ensure_ascii=False).replace("<", r"\u003c")
     meta_json = json.dumps(meta_map, ensure_ascii=False).replace("<", r"\u003c")
     return f'''<!DOCTYPE html>
 <html lang="zh-CN" data-tone-mode="light" data-tone-accent="obsidian">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{html.escape(doc_title)} · {base_v} → {target_v}</title>
+<title>{html.escape(doc_title)} · {tabs[route]} · {base_v} → {target_v}</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="stylesheet" href="/assets/katex/katex.min.css">
 <script src="/assets/katex/katex.min.js"></script>
@@ -2938,6 +3629,7 @@ kbd {{
 {SWITCH_STYLE}
 {MD_STYLE}
 {EN_STYLE if latex else ""}
+{EDIT_STYLE}
 </style>
 </head>
 <body class="{'en-review' if latex else ''}">
@@ -3052,8 +3744,10 @@ kbd {{
 
 <div id="toast" class="toast tone-glass-floating">{ICON_CHECK}<span id="toast-msg">已保存</span></div>
 
+{EDIT_TEMPLATE}
 <script>
 const META = {meta_json};
+const EDIT = {edit_json};
 const isLatex = {json.dumps(latex)};
 const MODE_KEY = isLatex ? 'prs_en_diff_mode' : 'prs_diff_mode';
 const CHANGES_KEY = isLatex ? 'prs_en_only_changes' : 'prs_only_changes';
@@ -3239,7 +3933,7 @@ document.addEventListener('keydown', e => {{
 const bubble = document.getElementById('sel-bubble');
 let pendingSel = null;
 document.addEventListener('mouseup', e => {{
-  if (e.target.closest('#sel-bubble') || document.getElementById('modal-bg').style.display === 'flex') return;
+  if (e.target.closest('#sel-bubble, .edit-panel') || document.getElementById('modal-bg').style.display === 'flex') return;
   const sel = window.getSelection();
   const txt = sel ? sel.toString().trim() : '';
   if (txt.length >= 2) {{
@@ -3289,6 +3983,7 @@ if (typeof ResizeObserver !== 'undefined') {{
 syncThemeUI();
 {SNAPSHOT_CLIENT if latex else ""}
 {MD_CLIENT}
+{EDIT_CLIENT}
 {THEME_SYNC}
 </script>
 </body>
@@ -3298,12 +3993,14 @@ syncThemeUI();
 def render_pdf_html() -> str:
     cfg = load_config(WORKSPACE)
     doc_title = cfg.get("title", "Paper Review Studio")
+    tabs = tab_labels(cfg)
     venue = cfg.get("venue") or ""
     limit = cfg.get("page_limit")
     hint = f"{venue} 正文上限 {limit} 页 · 总页数含参考文献及附录" if limit else ""
     fields = {
         "SYNC": THEME_SYNC + SNAPSHOT_CLIENT,
-        "SWITCH": studio_switch("/pdf"),
+        "SWITCH": studio_switch("/pdf", tabs),
+        "TAB": tabs["/pdf"],
         "SWITCHSTYLE": SWITCH_STYLE,
         "TITLE": html.escape(doc_title),
         "VENUE": html.escape(" · ".join(filter(None, [venue, "LaTeX PDF" if has_source() else "PDF"]))),
@@ -3321,7 +4018,7 @@ PDF_HTML = r'''<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>@@TITLE@@ · PDF 审阅</title>
+<title>@@TITLE@@ · @@TAB@@</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 
 <script>
@@ -5218,6 +5915,17 @@ class UnifiedHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
 
+        if parsed.path in SOURCE_ROUTES:
+            key = SOURCE_ROUTES[parsed.path]
+            try:
+                source = find_source(key, qs.get(key, [None])[0])
+                result = source_data(key, source, source[2].read_bytes())
+                return self._json(dict(ok=True, **result), headers={"ETag": result["etag"]})
+            except (ValueError, RuntimeError) as exc:
+                return self._error(400, str(exc))
+            except OSError:
+                return self._error(404, "Unknown or unavailable live source")
+
         if ((parsed.path in ("/en", "/en/") and not has_source()) or
                 (parsed.path in ("/pdf", "/pdf/") and not PDF_PATH)):
             page = ('<!doctype html><meta charset="utf-8"><title>Paper Review Studio</title>'
@@ -5230,13 +5938,16 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             vs = list_versions(os.path.join(WORKSPACE, "versions"))
             default_base = vs[-2] if len(vs) >= 2 else (vs[0] if vs else "v1")
             default_target = vs[-1] if vs else "v1"
+            sources = source_files("chapter")
+            if any(writable(path) for _, path in sources.values()):
+                vs.append("live")
             base_v = qs.get("base", [default_base])[0]
             target_v = qs.get("target", [default_target])[0]
             if base_v not in vs:
                 base_v = default_base
             if target_v not in vs:
                 target_v = default_target
-            md_html = render_html(base_v, target_v, vs)
+            md_html = render_html(base_v, target_v, vs, sources=sources)
             self._send_bytes(md_html.encode("utf-8"), "text/html; charset=utf-8")
 
         elif parsed.path in ("/pdf", "/pdf/"):
@@ -5265,6 +5976,9 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             self._send_bytes(FAVICON_SVG, "image/svg+xml; charset=utf-8",
                              extra_headers={"Cache-Control": "public, max-age=86400"})
 
+        elif parsed.path == "/assets/edit-worker.js":
+            self._send_bytes(EDIT_WORKER, MIME_MAP[".js"])
+
         elif parsed.path.startswith("/assets/"):
             self._asset(ASSETS_DIR, parsed.path.removeprefix("/assets/"))
 
@@ -5289,7 +6003,13 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             finally:
                 BUILD_LOCK.release()
             return self._json(report, 200 if report["ok"] else 422)
-        if route not in ANNOTATION_FILES and route not in ("/api/en/snapshot", "/api/pdf/redline"):
+        if route == "/api/md/snapshot" and self.headers.get("Content-Length", "0") == "0":
+            try:
+                return self._json({"ok": True, "version": snapshot_markdown()})
+            except (OSError, ValueError) as exc:
+                return self._error(400, str(exc))
+        if (route not in ANNOTATION_FILES and route not in EDIT_ROUTES
+                and route not in ("/api/md/snapshot", "/api/en/snapshot", "/api/pdf/redline")):
             return self._error(404, "Unknown endpoint")
         if self.headers.get_content_type() != "application/json":
             return self._error(415, "Expected application/json")
@@ -5300,6 +6020,16 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
             if route not in ANNOTATION_FILES and not isinstance(payload, dict):
                 raise ValueError("Expected a JSON object")
+            if route in EDIT_ROUTES:
+                expected = self.headers.get("If-Match") or payload.get("expected_etag")
+                if not expected:
+                    return self._error(428, "If-Match or expected_etag is required")
+                if not isinstance(expected, str) or expected != payload.get("expected_etag", expected):
+                    raise ValueError("Invalid or inconsistent ETag")
+                status, result = save_source(EDIT_ROUTES[route], payload, expected)
+                return self._json(result, status, {"ETag": result["etag"]})
+            if route == "/api/md/snapshot":
+                return self._json({"ok": True, "version": snapshot_markdown(payload.get("label"))})
             if route == "/api/pdf/redline":
                 result = redline_report(payload.get("base"), payload.get("target"), payload.get("force", False))
                 return self._json(result, 200 if result["ok"] else 422)
@@ -5319,6 +6049,8 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             return self._error(400, str(exc))
         except FileNotFoundError as exc:
             return self._error(404, str(exc))
+        except PermissionError as exc:
+            return self._error(403, str(exc))
         except (OSError, subprocess.SubprocessError) as exc:
             return self._error(500, str(exc))
         path = Path(WORKSPACE) / ANNOTATION_FILES[route]

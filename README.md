@@ -5,7 +5,7 @@ A reusable agent skill and local review studio for Markdown drafts, LaTeX revisi
 ## What's new in v2
 
 - **Markdown · `/`** — Compare arbitrary versions from a sticky toolbar. Step through changes with `[` and `]`, search with `⌘K`, `Ctrl+K` or `/`, and keep your place across side-by-side, inline and clean reading modes. Wide tables scroll horizontally, pin the first column and can stack at full width.
-- **LaTeX Diff · `/en`** — Review sections in manuscript order, switch between formatted text and Raw LaTeX, inspect formulas with offline KaTeX and save snapshots. The viewer recognizes simple zero-argument preamble macros.
+- **LaTeX · `/en`** — Review sections in manuscript order, switch between formatted text and Raw LaTeX, inspect formulas with offline KaTeX and save snapshots. The viewer recognizes simple zero-argument preamble macros.
 - **PDF · `/pdf`** — Compare clean and `latexdiff` redline PDFs. Offline PDF.js renders HiDPI pages with selectable text. Highlight text across two columns, Shift-drag a region, Shift-click a pin or attach a page note. Margin cards follow the selected version. The drawer keeps notes from all versions.
 - **Annotations** — Edit, resolve, reopen, filter and copy notes as Markdown. Each view uses its own workspace file (`user_annotations.json`, `en_annotations.json`, `pdf_annotations.json`). Atomic saves and ETags protect concurrent edits. A stale save gets HTTP 412 so you can review the latest notes before retrying.
 - **Review workflow** — [SKILL.md](./SKILL.md) and the [review prompts](./references/review-prompts.md) cover parallel section review, annotation triage, claim strength, venue style and independent second opinions.
@@ -91,6 +91,8 @@ python3 scripts/export_pdf.py \
 
 For a new workspace, add `--paper-dir ./tex --page-limit 10` to `init_workspace.py`. Both flags are optional. You can also set `paper_dir`, `venue` and `page_limit` in `review_config.json`. Relative config paths resolve from the workspace. The PDF page-limit hint appears only when a limit is set.
 
+The default tabs are **Markdown | LaTeX | PDF**. To rename them and their browser titles, add `"tab_labels": {"md": "Draft", "latex": "Source", "pdf": "Proof"}` to `review_config.json` and refresh. Omitted or blank labels keep their defaults.
+
 For an existing workspace, supply the directory at launch. The server accepts `--host` (loopback only), `--port`, `--main-tex` (default `main.tex`) and `--pdf` (default `<paper-dir>/main.pdf`). Use `--pdf ./draft.pdf` alone to annotate an existing PDF. With no paper directory or PDF, only Markdown appears.
 
 ```bash
@@ -112,7 +114,17 @@ Use the same `--main-tex` throughout for a different entry file. The parser foll
 
 Snapshot IDs default to `en-v1`, `en-v2` and so on. Set `snapshot_prefix` in the config or pass `--prefix rev-` to `snapshot` for IDs like `rev-1`. Snapshots in `en_versions/` capture TeX sources, referenced bibliographies and the current PDF if present. For a custom PDF, pass `--pdf` to `snapshot` as well. Redlines in `en_diffs/` use the project's current classes, styles and graphics. Keep those resources available. Use `redline --force` to bypass the cache.
 
-Run the parser and cache tests with `python3 -m unittest discover -s tests`. They require only the Python standard library.
+### Edit the live manuscript
+
+Hover over a block and choose **编辑**, or use **编辑整章** on `/` and **编辑整节 .tex** on `/en`. The editor loads the current source from the configured `source_dir` or `paper_dir`. Saving from a historical comparison switches to that snapshot → `live`. If a historical block no longer has a unique match, the editor opens the full live file for manual review. Historical snapshots stay read-only.
+
+Use **⌘/Ctrl+Enter** to save or **Esc** to cancel. On `/`, **保存快照** copies all configured Markdown chapters to the next `vN` and updates the workspace labels. On `/en`, **保存并重编 PDF** (**Shift+⌘/Ctrl+Enter**) also rebuilds the live PDF. A failed build leaves the source saved, keeps the previous PDF and displays the compiler log in the open editor. A successful build links to both PDF views.
+
+Each edit checks the SHA-256 ETag of the complete file. If another writer changes it, the editor keeps your draft and shows the disk version. Load that version, merge your draft and save again before leaving the page.
+
+For client integrations, read `GET /api/md/source?chapter=<id>` or `GET /api/en/source?section=<id>`. Send the returned ETag in `If-Match` or `expected_etag` with JSON to `POST /api/md/edit` or `POST /api/en/edit`. Include the same `chapter` or `section`, replacement `content`, and `mode` (`file` or `block`). Block edits require `expected_block_text` and the returned half-open Unicode character offsets `raw_start` and `raw_end`. Markdown also accepts one-based inclusive `start_line` and `end_line`. Missing preconditions return HTTP 428. A stale revision or block returns HTTP 412 with current content and ETag. For LaTeX, set `rebuild: true` and check `saved` and `build.ok` separately. To capture a Markdown snapshot, post `{}` or a JSON object with a `label` to `/api/md/snapshot`.
+
+Run the parser, cache and editing tests with `python3 -m unittest discover -s tests`. They require only the Python standard library.
 
 ## Workflow Overview（中文简述）
 
