@@ -1,0 +1,977 @@
+#!/usr/bin/env python3
+r"""LaTeX review backend. All public functions accept str or Path roots.
+
+list_en_versions returns manifest entries oldest first, followed by virtual live.
+snapshot_en_version returns the new entry. get_en_version_dir returns a Path.
+build_redline_pdf returns a JSON-ready result (including an absolute pdf_path).
+build_en_section_diff returns {ok, base_v, target_v, added, deleted, sections}.
+Sections have id, title, file, added, deleted, raw={left,right} and blocks.
+Each block has id, kind, status (equal/insert/delete/replace), added, deleted,
+raw={left,right} (literal TeX),
+sbs={left,right}, inline and clean (escaped HTML fragments). Use textContent
+for raw, innerHTML for rendered modes, then KaTeX auto-render with $$ before $.
+Counts include words, numbers and atomic formulas, citations and references,
+excluding punctuation, spacing and TeX layout. clean is always the target.
+
+Run latex_diff.py {snapshot,list,section-diff,redline} --help for JSON CLI options.
+"""
+from __future__ import annotations
+
+import argparse
+import difflib
+import fcntl
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import NamedTuple
+
+__all__ = [
+    "list_en_versions", "snapshot_en_version", "get_en_version_dir",
+    "build_redline_pdf", "build_en_section_diff",
+]
+
+_LOCKS = {}
+_GUARD = threading.Lock()
+
+
+@contextmanager
+def _locked(path):
+    # flock also protects independent CLI/server processes. Lock the versions
+    # directory itself for numbering so no extra file is needed in the manifest.
+    with _GUARD:
+        lock = _LOCKS.setdefault(path, threading.Lock())
+    with lock:
+        flags = os.O_RDONLY if path.is_dir() else os.O_CREAT | os.O_RDWR
+        fd = os.open(path, flags, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+
+def _write_json(path, data):
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        staged.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        staged.replace(path)
+
+
+def _read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _pages(pdf):
+    if not pdf.is_file() or not shutil.which("pdfinfo"):
+        return None
+    try:
+        info = subprocess.run(["pdfinfo", str(pdf)], capture_output=True, timeout=15, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(rb"^Pages:\s+(\d+)", info.stdout, re.M)
+    return int(match[1]) if match else None
+
+
+_INPUT = re.compile(r"\\(?:input|include)\s*\{([^{}]+)\}")
+_BIB = re.compile(r"\\(?:bibliography|addbibresource)(?:\[[^]]*\])?\s*\{([^{}]+)\}")
+_BEGIN = re.compile(r"\\begin\s*\{document\}")
+
+
+def validate_main(name):
+    if Path(name).name != name or not name.endswith(".tex") or name.startswith("-"):
+        raise ValueError("Expected a .tex filename inside --paper-dir")
+    return name
+
+
+def _relative(name, extension):
+    path = Path(name.strip())
+    if not path.name or path.is_absolute() or ".." in path.parts or "\\" in name:
+        raise ValueError(f"Expected a local input path: {name!r}")
+    return path.as_posix() + ("" if path.suffix == extension else extension)
+
+
+def _chapters(root, main_tex, source):
+    names = [_relative(m[1], ".tex") for m in _INPUT.finditer(_uncomment(source))]
+    if not names:
+        names = sorted(p.relative_to(root).as_posix() for p in (root / "sections").glob("*.tex"))
+    if not names:
+        names = sorted(p.name for p in root.glob("*.tex") if p.name != main_tex)
+    # A single-file paper still has a reviewable document body.
+    return list(dict.fromkeys(names)) or [main_tex]
+
+
+def _sources(root, main_tex):
+    """Freeze the entry point, included files (including nested inputs) and bibliographies."""
+    files = {}
+
+    def read(name):
+        path = root / name
+        if not path.resolve().is_relative_to(root):
+            raise ValueError(f"Source outside paper directory: {name}")
+        files[name] = path.read_bytes()
+        return files[name]
+
+    def visit(name):
+        if name in files:
+            return
+        source = read(name).decode("utf-8")
+        text = _uncomment(source)
+        for m in _BIB.finditer(text):
+            for key in m[1].split(","):
+                bib = _relative(key, ".bib")
+                if (root / bib).is_file():
+                    read(bib)
+        for m in _INPUT.finditer(text):
+            visit(_relative(m[1], ".tex"))
+
+    visit(validate_main(main_tex))
+    chapters = _chapters(root, main_tex, files[main_tex].decode("utf-8"))
+    for name in chapters:
+        visit(name)
+    return files, chapters
+
+
+def _hashes(files):
+    return {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+
+
+def _manifest(root):
+    path = root / "manifest.json"
+    return _read_json(path)["versions"] if path.exists() else []
+
+
+def get_en_version_dir(workspace, paper_dir, ver_id, main_tex="main.tex"):
+    """Resolve only known snapshots and the live source directory."""
+    if ver_id == "live":
+        path = Path(paper_dir).resolve()
+    elif isinstance(ver_id, str) and re.fullmatch(r"[A-Za-z0-9_-]+", ver_id):
+        root = Path(workspace).resolve() / "en_versions"
+        path = root / ver_id
+        if path.is_symlink() or not any(v["id"] == ver_id for v in _manifest(root)):
+            raise ValueError(f"Unknown LaTeX version: {ver_id!r}")
+    else:
+        raise ValueError(f"Invalid LaTeX version: {ver_id!r}")
+    if not (path / validate_main(main_tex)).is_file():
+        raise FileNotFoundError(f"{main_tex} unavailable for version {ver_id}")
+    return path
+
+
+def _revision(paper, main_tex, pdf_path):
+    files, _ = _sources(paper, main_tex)
+    pdf = Path(pdf_path) if pdf_path else paper / "main.pdf"
+    if pdf.is_file():
+        files["main.pdf"] = pdf.read_bytes()
+    return files, pdf
+
+
+def list_en_versions(workspace, paper_dir, main_tex="main.tex", pdf_path=None):
+    """Only the returned list includes live. The manifest contains snapshots only."""
+    paper = get_en_version_dir(workspace, paper_dir, "live", main_tex)
+    files, pdf = _revision(paper, main_tex, pdf_path)
+    live = dict(id="live", label="live · 当前 LaTeX 稿", created_at=None,
+                pages=_pages(pdf), files_sha256=_hashes(files))
+    return [*_manifest(Path(workspace) / "en_versions"), live]
+
+
+def snapshot_en_version(workspace, paper_dir, label=None, main_tex="main.tex", prefix="en-v", pdf_path=None):
+    """Stage an immutable revision and publish the ordered manifest last."""
+    if not isinstance(prefix, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", prefix):
+        raise ValueError("Snapshot prefixes may contain letters, digits, '_' and '-'")
+    pattern = re.compile(re.escape(prefix) + r"([1-9]\d*)")
+    root = Path(workspace).resolve() / "en_versions"
+    root.mkdir(parents=True, exist_ok=True)
+    paper = get_en_version_dir(workspace, paper_dir, "live", main_tex)
+    with _locked(root):
+        entries = _manifest(root)
+        existing = {v["id"] for v in entries} | {p.name for p in root.iterdir()}
+        number = max((int(m[1]) for name in existing if (m := pattern.fullmatch(name))), default=0) + 1
+        ver_id = f"{prefix}{number}"
+        default = "Initial LaTeX Snapshot" if number == 1 else "LaTeX Snapshot"
+        files, _ = _revision(paper, main_tex, pdf_path)
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            staged = Path(tmp) / ver_id
+            for name, data in files.items():
+                out = staged / name
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(data)
+            entry = dict(id=ver_id, label=label or f"{ver_id} · {default}",
+                         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                         pages=_pages(staged / "main.pdf"), files_sha256=_hashes(files))
+            staged.rename(root / ver_id)
+            try:
+                _write_json(root / "manifest.json", {"versions": [*entries, entry]})
+            except BaseException:
+                (root / ver_id).rename(staged)
+                raise
+        return entry
+
+
+# Redlines -------------------------------------------------------------------
+
+def _flatten(files, main_tex):
+    def expand(name, ancestors):
+        if name in ancestors:
+            raise ValueError(f"Circular LaTeX input: {name}")
+        source = files[name].decode("utf-8")
+        # Leave commented commands intact and use the original offsets for replacements.
+        chunks, pos = [], 0
+        for match in _INPUT.finditer(_mask_comments(source)):
+            child = _relative(match[1], ".tex")
+            chunks.extend([source[pos:match.start()], "\n", expand(child, ancestors | {name}), "\n"])
+            pos = match.end()
+        return "".join([*chunks, source[pos:]])
+    return expand(main_tex, set())
+
+
+_BUILD_OUTPUTS = {".aux", ".log", ".blg", ".bbl", ".out", ".toc", ".fls", ".fdb_latexmk",
+                  ".synctex", ".bcf", ".lof", ".lot", ".nav", ".snm", ".vrb", ".idx", ".ind"}
+
+
+def _is_output(path):
+    return path.suffix.lower() in _BUILD_OUTPUTS or path.name.endswith((".synctex.gz", ".run.xml"))
+
+
+def _assets(paper, workspace, main_tex):
+    """Share project resources, excluding build products and the review workspace."""
+    for path in sorted(paper.iterdir()):
+        if path.name.startswith(".") or path.resolve() == workspace:
+            continue
+        if workspace == paper and path.name in ("en_versions", "en_diffs", "versions"):
+            continue
+        if path.name in ("main.pdf", Path(main_tex).with_suffix(".pdf").name):
+            continue
+        if path.suffix.lower() == ".tex" or _is_output(path):
+            continue
+        if path.is_file() or path.is_dir():
+            yield path
+
+
+def _fingerprint(paper, workspace, main_tex, base, target):
+    digest = hashlib.sha256(json.dumps([main_tex, _hashes(base), _hashes(target)],
+                                       sort_keys=True).encode())
+    nested_workspace = workspace != paper and workspace.is_relative_to(paper)
+    for path in _assets(paper, workspace, main_tex):
+        for item in sorted(path.rglob("*")) if path.is_dir() else [path]:
+            if _is_output(item) or not item.is_file():
+                continue
+            if nested_workspace and item.resolve().is_relative_to(workspace):
+                continue
+            name = item.relative_to(paper).as_posix()
+            if name in base or name in target:
+                continue  # Frozen sources have already been hashed above.
+            digest.update(name.encode())
+            with item.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _latexdiff():
+    exe = shutil.which("latexdiff")
+    if exe:
+        return [exe]
+    # Some TeX Live packages include the Perl script without a PATH wrapper.
+    if shutil.which("kpsewhich") and shutil.which("perl"):
+        find = subprocess.run(["kpsewhich", "-format=texmfscripts", "latexdiff.pl"],
+                              capture_output=True, text=True, timeout=10)
+        script = find.stdout.strip()
+        if find.returncode == 0 and Path(script).is_file():
+            return ["perl", script]
+    raise FileNotFoundError("latexdiff missing. Install with brew install latexdiff or tlmgr install latexdiff.")
+
+
+def _bibliography(old, new):
+    """Keep removed citation keys resolvable when comparing two bibliographies."""
+    if old == new:
+        return new
+    entry = re.compile(rb"(?mi)^@[a-z]+\s*[{(]\s*([^,\s]+)\s*,")
+    keys = set(entry.findall(new))
+    starts = list(entry.finditer(old))
+    missing = [old[m.start():starts[i+1].start() if i+1 < len(starts) else len(old)]
+               for i, m in enumerate(starts) if m[1] not in keys]
+    return b"\n".join([new, *missing])
+
+
+def _stage_assets(tmp, paper, workspace, main_tex, base, target):
+    # Materialize snapshot bibliographies before linking. Never write through a
+    # link to the live project, including for nested bibliography directories.
+    for name in base.keys() | target.keys():
+        if name.endswith(".bib"):
+            dest = tmp / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            data = _bibliography(base.get(name, b""), target.get(name, b""))
+            live = paper / name
+            if live.is_file() and live.read_bytes() == data:
+                dest.symlink_to(live)
+            else:
+                dest.write_bytes(data)
+
+    def link(path):
+        # A previous build may have left a chapter .aux next to an included
+        # source. Linking that file would let TeX write back to the project.
+        if _is_output(path):
+            return
+        dest = tmp / path.relative_to(paper)
+        if not dest.exists():
+            dest.symlink_to(path, target_is_directory=path.is_dir())
+        elif dest.is_dir() and path.is_dir():
+            for child in path.iterdir():
+                link(child)
+
+    for path in _assets(paper, workspace, main_tex):
+        if path.name != "redline.pdf":
+            link(path)
+
+
+def _run(args, directory):
+    if not shutil.which(args[0]):
+        raise FileNotFoundError(f"{args[0]} is missing. Install TeX Live and check PATH.")
+    return subprocess.run(args, cwd=directory, timeout=120, check=True, stdin=subprocess.DEVNULL,
+                          capture_output=True, encoding="utf-8", errors="replace").stdout
+
+
+def compile_pdf(directory, main_tex):
+    """Build in a disposable directory. Invoke BibTeX only when requested by the document."""
+    job = Path(main_tex).stem
+    latex = ["pdflatex", "-no-shell-escape", "-file-line-error", "-halt-on-error",
+             "-interaction=nonstopmode", main_tex]
+    _run(latex, directory)
+    aux = directory / f"{job}.aux"
+    if aux.exists() and b"\\bibdata{" in aux.read_bytes():
+        _run(["bibtex", job], directory)
+    _run(latex, directory)
+    log = _run(latex, directory)
+    pdf = directory / f"{job}.pdf"
+    with pdf.open("rb") as result:
+        if result.read(5) != b"%PDF-":
+            raise ValueError("pdflatex did not produce a PDF")
+    return pdf, log
+
+
+def rebuild_pdf(workspace, paper_dir, main_tex, pdf_path):
+    """Publish a successful build atomically, with all intermediate files isolated."""
+    paper = Path(paper_dir).resolve()
+    files, _ = _sources(paper, main_tex)
+    with tempfile.TemporaryDirectory(dir=Path(pdf_path).parent, prefix=".review-build-") as scratch:
+        tmp = Path(scratch)
+        for name, data in files.items():
+            if name.endswith(".bib"):
+                continue  # The asset pass handles bibliographies.
+            out = tmp / name
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+        _stage_assets(tmp, paper, Path(workspace).resolve(), main_tex, files, files)
+        pdf, log = compile_pdf(tmp, main_tex)
+        pdf.replace(pdf_path)
+    return log
+
+
+def _compile(tmp, paper, workspace, main_tex, base, target):
+    _stage_assets(tmp, paper, workspace, main_tex, base, target)
+    for name, files in (("base.tex", base), ("target.tex", target)):
+        (tmp / name).write_text(_flatten(files, main_tex), encoding="utf-8")
+
+    # Whole formula markup preserves aligned equations and cases.
+    diff = _run([*_latexdiff(), "--type=UNDERLINE", "--math-markup=whole",
+                 "--graphics-markup=none", "--append-textcmd=para", "--config",
+                 "MINWORDSBLOCK=1", "base.tex", "target.tex"], tmp)
+    (tmp / "redline.tex").write_text(diff, encoding="utf-8")
+    pdf, log = compile_pdf(tmp, "redline.tex")
+    unresolved = [line for line in log.splitlines() if re.search(
+        r"^! |LaTeX Error:|There were undefined (?:references|citations)|"
+        r"(?:Citation|Reference) .* undefined|multiply defined labels", line)]
+    if unresolved:
+        raise ValueError("\n".join(unresolved[:12]))
+    return _pages(pdf)
+
+
+def build_error(exc):
+    outputs = [getattr(exc, key, "") or "" for key in ("stdout", "stderr")]
+    log = "\n".join(s.decode(errors="replace") if isinstance(s, bytes) else s for s in outputs)
+    return dict(ok=False, error=str(exc), log=log.strip()[-5000:] or str(exc))
+
+
+def build_redline_pdf(workspace, paper_dir, base_v, target_v, force=False, main_tex="main.tex"):
+    """Compile a pair once across processes. A failed build never replaces a good PDF."""
+    result = dict(ok=False, base_v=base_v, target_v=target_v, pdf_path=None,
+                  pages=None, cached=False, mtime=None)
+    try:
+        paper = Path(paper_dir).resolve()
+        a = get_en_version_dir(workspace, paper, base_v, main_tex)
+        b = get_en_version_dir(workspace, paper, target_v, main_tex)
+        workspace = Path(workspace).resolve()
+        cache = workspace / "en_diffs"
+        cache.mkdir(parents=True, exist_ok=True)
+        key = f"{base_v}_to_{target_v}"
+        pdf, meta = cache / f"{key}.pdf", cache / f"{key}.meta.json"
+        with _locked(cache / f".{key}.lock"):
+            base, target = _sources(a, main_tex)[0], _sources(b, main_tex)[0]
+            fingerprint = _fingerprint(paper, workspace, main_tex, base, target)
+            if not force and pdf.is_file() and meta.is_file():
+                try:
+                    info = _read_json(meta)
+                    cached = (info["fingerprint"] == fingerprint and "pages" in info
+                              and info["pdf_sha256"] == hashlib.sha256(pdf.read_bytes()).hexdigest())
+                except (KeyError, TypeError, ValueError):
+                    cached = False
+                if cached:
+                    return dict(result, ok=True, pdf_path=str(pdf), cached=True,
+                                pages=info["pages"], mtime=pdf.stat().st_mtime)
+            # Same filesystem for atomic rename, including when /tmp is on a different volume.
+            with tempfile.TemporaryDirectory(dir=cache, prefix=".build-") as scratch:
+                tmp = Path(scratch)
+                pages = _compile(tmp, paper, workspace, main_tex, base, target)
+                current = _fingerprint(paper, workspace, main_tex,
+                                       _sources(a, main_tex)[0], _sources(b, main_tex)[0])
+                if current != fingerprint:
+                    raise ValueError("Sources changed during compilation. Retry the comparison.")
+                staged = tmp / "redline.pdf"
+                digest = hashlib.sha256(staged.read_bytes()).hexdigest()
+                staged.replace(pdf)
+                _write_json(meta, dict(fingerprint=fingerprint, pdf_sha256=digest,
+                                       pages=pages, base_v=base_v, target_v=target_v))
+            return dict(result, ok=True, pdf_path=str(pdf), pages=pages, mtime=pdf.stat().st_mtime)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return {**result, **build_error(exc)}
+
+
+# Chapter structure ----------------------------------------------------------
+
+_LABEL = re.compile(r"\\label\s*\{([^{}]+)\}")
+_BOUNDARY = re.compile(
+    r"\\begin\{(?P<env>(?:table|figure|equation|align|gather|multline|displaymath)\*?)\}"
+    r".*?\\end\{(?P=env)\}"
+    r"|(?P<display>\\\[.*?\\\]|\$\$.*?\$\$)"
+    r"|\\(?P<listop>begin|end)\{(?P<list>itemize|enumerate|abstract)\}(?:\[[^\]]*\])?"
+    r"|\\(?P<heading>(?:sub){0,2}section)\*?\s*(?:\[[^\]]*\]\s*)?(?=\{)"
+    r"|\\(?P<runin>item|para)\b"
+    r"|\\addcontentsline\{toc\}\{section\}\{[^{}]*\}"
+    r"|\n[ \t]*\n+", re.S)
+_GROUPS = re.compile(r"\\.|[{}]", re.S)
+
+
+def _group(text, start):
+    """Read one balanced brace group. Escaped braces are ordinary characters."""
+    if not text.startswith("{", start):
+        raise ValueError(f"Expected a TeX group near {text[start:start+40]!r}")
+    depth = 0
+    for m in _GROUPS.finditer(text, start):
+        if m[0] == "{":
+            depth += 1
+        elif m[0] == "}":
+            depth -= 1
+            if not depth:
+                return text[start + 1:m.start()], m.end()
+    raise ValueError(f"Unclosed TeX group near {text[start:start+60]!r}")
+
+
+def _argument(text, command):
+    match = re.search(r"\\" + command + r"(?:\[[^\]]*\])?\s*(?=\{)", text)
+    return _group(text, match.end())[0] if match else ""
+
+
+def _uncomment(text):
+    return re.sub(r"\\.|%[^\n]*", lambda m: "" if m[0].startswith("%") else m[0], text)
+
+
+class _Block(NamedTuple):
+    kind: str
+    raw: str
+    marker: str = ""
+
+
+def _blocks(source):
+    # Mask comments without moving source offsets used for literal raw mode.
+    masked = _mask_comments(source)
+    pos = start = 0
+    kind, marker = "paragraph", ""
+    lists = []
+    while True:
+        m = _BOUNDARY.search(masked, pos)
+        end = m.start() if m else len(source)
+        if masked[start:end].strip():
+            yield _Block(kind, source[start:end].strip(), marker)
+        if not m:
+            return
+        kind, marker = "paragraph", ""
+        start = pos = m.end()
+        if m["env"] or m["display"]:
+            env = (m["env"] or "").rstrip("*")
+            kind_name = env if env in ("table", "figure") else "equation"
+            yield _Block(kind_name, source[m.start():pos])
+        elif m["heading"]:
+            _, pos = _group(masked, pos)
+            label = re.match(r"\s*\\label\s*\{[^{}]+\}", masked[pos:])
+            if label:
+                pos += label.end()
+            yield _Block(m["heading"], source[m.start():pos])
+            start = pos
+        elif m["runin"]:
+            kind, start = m["runin"], m.start()
+            if kind == "item":
+                marker = "•"
+                if lists and lists[-1] is not None:
+                    lists[-1] += 1
+                    marker = f"{lists[-1]}."
+        elif m["list"] and m["list"] != "abstract":
+            if m["listop"] == "begin":
+                lists.append(0 if m["list"] == "enumerate" else None)
+            elif lists:
+                lists.pop()
+
+
+def _references(chapters):
+    """Derive numbers from the snapshot, without depending on a stale .aux."""
+    refs = {}
+    counters = dict(figure=0, table=0, equation=0)
+    number = sub = subsub = 0
+    for blocks in chapters:
+        for block in blocks:
+            if block.kind in counters:
+                if block.kind == "equation" and re.match(r"\\begin\{[^}]*\*\}", block.raw):
+                    continue
+                counters[block.kind] += 1
+                value = str(counters[block.kind])
+            elif block.kind == "section":
+                if not block.raw.startswith(r"\section*"):
+                    number += 1
+                    sub = subsub = 0
+                value = _argument(block.raw, r"section\*?") if block.raw.startswith(r"\section*") else str(number)
+            elif block.kind == "subsection":
+                sub += 1
+                subsub = 0
+                value = f"{number}.{sub}"
+            elif block.kind == "subsubsection":
+                subsub += 1
+                value = f"{number}.{sub}.{subsub}"
+            else:
+                continue
+            for label in _LABEL.findall(_uncomment(block.raw)):
+                refs[label] = value
+    return refs
+
+
+# A token owns all its markup. Diff operations never see HTML tags, partial
+# commands, citation keys, or the contents of an inline or display equation.
+class _Token(NamedTuple):
+    markup: str
+    words: int = 1
+
+
+_LEX = re.compile(
+    r"(?P<math>\$(?:\\.|[^$\\])*\$|\\\(.*?\\\))"
+    r"|(?P<command>\\(?:[a-zA-Z]+|.))"
+    r"|(?P<word>[^\W_]+(?:[-'’][^\W_]+|\.(?=\d)\d+)*)"
+    r"|\x60\x60|''|---|--|\s+|.", re.S)
+_FORMAT = {"textbf": "strong", "emph": "em", "textit": "em", "texttt": "code",
+           "para": "strong", "underline": "u", "textrm": "span", "textsc": "span"}
+_SYMBOLS = {"pp": "\u2009pp", "ie": "i.e.,", "eg": "e.g.,",
+            "cmark": "✓", "pmark": "○", "xmark": "✗", ",": "\u2009", " ": " ",
+            "textasciitilde": "~", "textbackslash": "\\", "ldots": "…"}
+_PUNCT = {"\x60\x60": "“", "''": "”", "---": "—", "--": "–", "~": "\u00a0", "'": "’"}
+
+
+class _References(NamedTuple):
+    labels: dict
+    macros: dict
+
+
+def _math(body, refs, display=False):
+    body = _LABEL.sub("", body).strip()
+    body = re.sub(r"\\([a-zA-Z]+)", lambda m: refs.macros.get(m[1], m[0]), body)
+    body = re.sub(r"\\pp\b", lambda _: r"\,\mathrm{pp}", body)
+    fence = "$$" if display else "$"
+    return _Token(fence + html.escape(body, quote=False) + fence)
+
+
+def _tokens(text, refs, expanding=()):
+    pos = 0
+    while pos < len(text):
+        m = _LEX.match(text, pos)
+        pos = m.end()
+        value = m[0]
+        if m["math"]:
+            yield _math(value[1:-1] if value.startswith("$") else value[2:-2], refs)
+            continue
+        if m["command"]:
+            cmd = value[1:]
+            if cmd in ("scriptsize", "footnotesize", "normalfont", "centering", "small",
+                       "noindent", "newpage", "clearpage", "pagebreak", "xspace"):
+                continue
+            if cmd in ("newline", "\\"):
+                yield _Token("<br>", 0)
+                continue
+            macros = refs.macros
+            if cmd in macros and cmd not in expanding and len(expanding) < 8:
+                yield from _tokens(macros[cmd], refs, (*expanding, cmd))
+                continue
+            if cmd in _SYMBOLS:
+                yield _Token(html.escape(_SYMBOLS[cmd]), int(cmd not in (" ", ",")))
+                continue
+            if cmd in "%&#_{}$":
+                yield _Token(html.escape(cmd), 0)
+                continue
+            if cmd in _FORMAT or cmd in ("label", "cite", "ref", "eqref", "url"):
+                group = re.match(r"\s*(?:\[[^\]]*\]\s*)?(?=\{)", text[pos:])
+                if group:
+                    arg, pos = _group(text, pos + group.end())
+                    if cmd in _FORMAT:
+                        tag = _FORMAT[cmd]
+                        for t in _tokens(arg, refs, expanding):
+                            yield t if t.markup.isspace() else _Token(
+                                f"<{tag}>{t.markup}</{tag}>", t.words)
+                    elif cmd == "cite":
+                        keys = ", ".join(key.strip() for key in arg.split(","))
+                        yield _Token(f"<cite>[{html.escape(keys)}]</cite>")
+                    elif cmd in ("ref", "eqref"):
+                        label = html.escape(refs.labels.get(arg, arg))
+                        if cmd == "eqref":
+                            label = f"({label})"
+                        yield _Token(f'<span class="ref" title="{html.escape(arg)}">{label}</span>')
+                    elif cmd == "url":
+                        yield _Token(f"<code>{html.escape(arg)}</code>")
+                    continue
+        if value in ("{", "}"):
+            continue
+        if value.isspace():
+            yield _Token(" ", 0)
+        else:
+            yield _Token(html.escape(_PUNCT.get(value, value)), int(bool(m["word"])))
+
+
+def _display(raw, refs):
+    env = re.match(r"\\begin\{([^}]+)\}", raw)
+    if env:
+        body = raw[env.end():raw.rfind(r"\end{")]
+        name = env[1].rstrip("*")
+        if name in ("align", "gather", "multline"):
+            inner = "aligned" if name == "align" else "gathered"
+            body = "\\begin{" + inner + "}" + body + "\\end{" + inner + "}"
+    else:
+        body = raw[2:-2]
+    return _math(body, refs, True)
+
+
+def _table_rows(raw):
+    """Read booktabs rows, keeping line breaks inside stacked headers in one cell."""
+    tab = re.search(r"\\begin\{(tabularx|tabular\*?)\}(?:\[[^\]]*\])?\s*", raw)
+    if not tab:
+        return
+    pos = tab.end()
+    for _ in range(1 if tab[1] == "tabular" else 2):
+        _, pos = _group(raw, pos)
+        while pos < len(raw) and raw[pos].isspace():
+            pos += 1
+    data = raw[pos:raw.rfind(r"\end{" + tab[1] + "}")]
+    data = re.sub(r"\\(?:toprule|midrule|bottomrule|addlinespace|hline)\b(?:\[[^]]*\])?", "", data)
+    data = re.sub(r"\\begin\{tabular\}(?:\[[^]]*\])?\{(?:[^{}]|\{[^{}]*\})*\}(.*?)\\end\{tabular\}",
+                  lambda m: m[1].replace(r"\\", r"\newline{}"), data, flags=re.S)
+    for row in re.split(r"\\\\(?:\[[^\]]*\])?", data):
+        if not row.strip():
+            continue
+        cells = []
+        for cell in re.split(r"(?<!\\)&", row):
+            cell = cell.strip()
+            span = re.match(r"\\multicolumn\{(\d+)\}", cell)
+            if span:
+                _, begin = _group(cell, span.end())
+                cell, _ = _group(cell, begin)
+            cells.append((int(span[1]) if span else 1, cell))
+        yield cells
+
+
+def _parts(block, refs):
+    """Alternate fixed HTML structure with editable token lists (one per cell)."""
+    if not block:
+        return []
+    raw = _uncomment(block.raw).strip()
+    kind = block.kind
+    if kind == "equation":
+        return ['<div class="equation">', [_display(raw, refs)], "</div>"]
+    if kind in ("section", "subsection", "subsubsection"):
+        tag = {"section": "h2", "subsection": "h3", "subsubsection": "h4"}[kind]
+        heading = _argument(raw, kind + r"\*?")
+        return [f"<{tag}>", list(_tokens(heading, refs)), f"</{tag}>"]
+    if kind == "item":
+        body = re.sub(r"^\\item\s*", "", raw)
+        return ['<div class="item"><span class="marker">', [_Token(block.marker, 0)], '</span> ',
+                list(_tokens(body, refs)), "</div>"]
+    if kind in ("table", "figure"):
+        number = refs.labels.get(_argument(raw, "label"), "")
+        prefix = f"{kind.title()} {number}. " if number else ""
+        caption = list(_tokens(_argument(raw, "caption"), refs))
+        if kind == "figure":
+            src = html.escape(_argument(raw, "includegraphics"))
+            return [f'<figure data-src="{src}"><figcaption>{prefix}', caption, "</figcaption></figure>"]
+        parts = [f'<div class="table"><table><caption>{prefix}', caption, "</caption><tbody>"]
+        for index, row in enumerate(_table_rows(raw)):
+            tag = "th" if index == 0 else "td"
+            parts.append("<tr>")
+            for span, cell in row:
+                attr = f' colspan="{span}"' if span > 1 else ""
+                parts.extend([f"<{tag}{attr}>", list(_tokens(cell, refs)), f"</{tag}>"])
+            parts.append("</tr>")
+        parts.append("</tbody></table>")
+        note = re.search(r"\\parbox\{[^{}]+\}\s*(?=\{)", raw)
+        if note:
+            body, _ = _group(raw, note.end())
+            parts.extend(['<p class="note">', list(_tokens(body, refs)), "</p>"])
+        parts.append("</div>")
+        return parts
+    return [f'<p class="{kind}">', list(_tokens(raw, refs)), "</p>"]
+
+
+def _join(tokens):
+    # Reassemble contiguous formatting after highlights have been placed.
+    value = "".join(t.markup for t in tokens)
+    return re.sub(r"</(strong|em|code|u|span)>(\s*)<\1>", r"\2", value)
+
+
+def _html(parts):
+    return "".join(p if isinstance(p, str) else _join(p) for p in parts)
+
+
+def _mark(value, tag):
+    if not value:
+        return ""
+    cls = "add" if tag == "ins" else "del"
+    return f'<{tag} class="{cls}">{value}</{tag}>'
+
+
+def _word_diff(a, b):
+    if a == b:
+        same = _join(a)
+        return same, same, same, 0, 0
+    left, right, inline = [], [], []
+    added = deleted = 0
+    matcher = difflib.SequenceMatcher(lambda t: t.markup.isspace(), a, b, autojunk=False)
+    for op, i, j, k, end in matcher.get_opcodes():
+        old, new = a[i:j], b[k:end]
+        if op == "equal":
+            before = after = both = _join(old)
+        else:
+            before = _mark(_join(old), "del")
+            after = _mark(_join(new), "ins")
+            both = before + after
+            deleted += sum(t.words for t in old)
+            added += sum(t.words for t in new)
+        left.append(before)
+        right.append(after)
+        inline.append(both)
+    return "".join(left), "".join(right), "".join(inline), added, deleted
+
+
+def _block_diff(old, new, refs_a, refs_b, block_id):
+    a = _parts(old, refs_a)
+    b = a if old == new and refs_a == refs_b else _parts(new, refs_b)
+    clean = _html(b)
+    added = deleted = 0
+    if a == b:
+        left = right = inline = clean
+    elif [p if isinstance(p, str) else None for p in a] == [
+            p if isinstance(p, str) else None for p in b]:
+        sides = [[], [], []]
+        for x, y in zip(a, b):
+            if isinstance(x, str):
+                values = (x, x, x)
+            else:
+                *values, add, delete = _word_diff(x, y)
+                added += add
+                deleted += delete
+            for side, text in zip(sides, values):
+                side.append(text)
+        left, right, inline = ("".join(side) for side in sides)
+    else:
+        # Whole blocks and changed table grids must not splice HTML across rows.
+        def flat(parts):
+            return [t for p in parts if isinstance(p, list) for t in p]
+        _, _, _, added, deleted = _word_diff(flat(a), flat(b))
+        left = _mark(_html(a), "del")
+        right = _mark(clean, "ins")
+        inline = left + right
+    status = ("insert" if not old else "delete" if not new else
+              "equal" if old == new and a == b else "replace")
+    return dict(id=block_id, kind=(new or old).kind, status=status, added=added, deleted=deleted,
+                raw=dict(left=old.raw if old else "", right=new.raw if new else ""),
+                sbs=dict(left=left, right=right), inline=inline, clean=clean)
+
+
+def _align_changes(a, b):
+    """Align changed runs by kind and lexical overlap around exact block anchors."""
+    costs = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
+    for i in range(len(a) + 1):
+        costs[i][0] = i
+    for j in range(len(b) + 1):
+        costs[0][j] = j
+    for i, old in enumerate(a, 1):
+        for j, new in enumerate(b, 1):
+            edit = 3
+            if old.kind == new.kind:
+                overlap = difflib.SequenceMatcher(None, old.raw.split(), new.raw.split()).quick_ratio()
+                edit = 1.5 - overlap
+            costs[i][j] = min(costs[i-1][j] + 1, costs[i][j-1] + 1, costs[i-1][j-1] + edit)
+    pairs = []
+    i, j = len(a), len(b)
+    while i or j:
+        if j and costs[i][j] == costs[i][j-1] + 1:
+            j -= 1
+            pairs.append((None, b[j]))
+        elif i and costs[i][j] == costs[i-1][j] + 1:
+            i -= 1
+            pairs.append((a[i], None))
+        else:
+            i -= 1
+            j -= 1
+            pairs.append((a[i], b[j]))
+    return reversed(pairs)
+
+
+def _align(a, b):
+    # List renumbering must not disrupt exact matches after an insertion.
+    def keys(blocks):
+        return [(x.kind, x.raw) for x in blocks]
+    matcher = difflib.SequenceMatcher(None, keys(a), keys(b), autojunk=False)
+    for op, i, j, k, end in matcher.get_opcodes():
+        if op == "equal":
+            yield from zip(a[i:j], b[k:end])
+        else:
+            yield from _align_changes(a[i:j], b[k:end])
+
+
+def _totals(items):
+    return {key: sum(item[key] for item in items) for key in ("added", "deleted")}
+
+
+_COMMAND = re.compile(r"\\(?:newcommand|renewcommand)\*?\s*\{\s*\\([A-Za-z]+)\s*\}"
+                      r"\s*(?:\[0\]\s*)?(?=\{)")
+
+
+def _macros(source):
+    """Read simple definitions once per revision, keeping TeX source views literal."""
+    preamble = _BEGIN.split(_uncomment(source), maxsplit=1)[0]
+    macros = {}
+    for m in _COMMAND.finditer(preamble):
+        body, _ = _group(preamble, m.end())
+        if m[1] not in _SYMBOLS and "#" not in body:
+            macros[m[1]] = body.strip()
+    return macros
+
+
+def _mask_comments(source):
+    return re.sub(r"\\.|%[^\n]*", lambda m: " " * len(m[0]) if m[0].startswith("%") else m[0], source)
+
+
+def _title(name, source, number, refs):
+    text = _uncomment(source)
+    if re.search(r"\\begin\s*\{abstract\}", text):
+        return "Abstract"
+    m = re.search(r"\\section(\*?)\s*(?:\[[^\]]*\])?\s*(?=\{)", text)
+    if m:
+        title, _ = _group(text, m.end())
+        rendered = _join(_tokens(title, refs))
+        plain = html.unescape(re.sub(r"<[^>]+>", "", rendered)).strip()
+        return plain if m[1] else f"§{number} {plain}"
+    stem = Path(name).stem
+    words = re.sub(r"[_-]+", " ", re.sub(r"^\d+[-_. ]*", "", stem)).strip() or stem
+    return words[:1].upper() + words[1:]
+
+
+def _load_sections(directory, main_tex):
+    files, names = _sources(directory, main_tex)
+    main = files[main_tex].decode("utf-8")
+    sources = {}
+    for name in names:
+        text = files[name].decode("utf-8")
+        if name == main_tex:
+            text = _BEGIN.split(text, maxsplit=1)[-1].split(r"\end{document}", 1)[0]
+        sources[name] = text
+    blocks = {name: list(_blocks(source)) for name, source in sources.items()}
+    refs = _References(_references(blocks.values()), _macros(main))
+    titles, number = {}, 1
+    for name, source in sources.items():
+        titles[name] = _title(name, source, number, refs)
+        number += sum(b.kind == "section" and not b.raw.startswith(r"\section*") for b in blocks[name])
+    return sources, blocks, refs, titles
+
+
+def build_en_section_diff(workspace, paper_dir, base_v, target_v, main_tex="main.tex"):
+    """Match by relative filename, preserving target order and showing removed chapters."""
+    def load(version):
+        directory = get_en_version_dir(workspace, paper_dir, version, main_tex)
+        return _load_sections(directory, main_tex)
+
+    raw_a, a, refs_a, titles_a = load(base_v)
+    raw_b, b, refs_b, titles_b = load(target_v)
+    sections = []
+    for name in dict.fromkeys([*b, *a]):
+        # Stable, HTML-safe anchors also distinguish same-named files in different folders.
+        stem = "tex-" + hashlib.sha256(name.encode()).hexdigest()[:16]
+        title = titles_b.get(name) or titles_a.get(name) or Path(name).stem
+        blocks = [_block_diff(old, new, refs_a, refs_b, f"{stem}-{n}")
+                  for n, (old, new) in enumerate(_align(a.get(name, []), b.get(name, [])), 1)]
+        sections.append(dict(id=stem, title=title, file=name, blocks=blocks,
+                             raw=dict(left=raw_a.get(name, ""), right=raw_b.get(name, "")), **_totals(blocks)))
+    return dict(ok=True, base_v=base_v, target_v=target_v, sections=sections, **_totals(sections))
+
+
+def paper_directory(workspace, override, config):
+    if override:
+        return Path(override).expanduser().resolve()
+    if config.get("paper_dir"):
+        return (Path(workspace) / Path(config["paper_dir"]).expanduser()).resolve()
+    return None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Snapshot and compare LaTeX revisions.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("snapshot", "list", "redline", "section-diff"):
+        sub = commands.add_parser(name)
+        sub.add_argument("--workspace", type=Path, required=True)
+        sub.add_argument("--paper-dir", type=Path, help="Default from review_config.json")
+        sub.add_argument("--main-tex", default="main.tex")
+        if name in ("snapshot", "list"):
+            sub.add_argument("--pdf", type=Path, help="Live PDF (default: main.pdf)")
+        if name == "snapshot":
+            sub.add_argument("--label")
+            sub.add_argument("--prefix", "--snapshot-prefix", help="Snapshot ID prefix (default: en-v)")
+        if name in ("redline", "section-diff"):
+            sub.add_argument("--base", required=True)
+            sub.add_argument("--target", default="live")
+        if name == "redline":
+            sub.add_argument("--force", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        cfg = args.workspace / "review_config.json"
+        config = _read_json(cfg) if cfg.is_file() else {}
+        paper = paper_directory(args.workspace, args.paper_dir, config)
+        if not paper:
+            raise ValueError("Specify --paper-dir or set paper_dir in review_config.json")
+        roots = (args.workspace, paper)
+        if args.command == "snapshot":
+            prefix = args.prefix or config.get("snapshot_prefix", "en-v")
+            result = snapshot_en_version(*roots, args.label, args.main_tex, prefix, args.pdf)
+        elif args.command == "list":
+            result = list_en_versions(*roots, args.main_tex, args.pdf)
+        elif args.command == "redline":
+            result = build_redline_pdf(*roots, args.base, args.target, args.force, args.main_tex)
+        else:
+            result = build_en_section_diff(*roots, args.base, args.target, args.main_tex)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        result = dict(ok=False, error=str(exc))
+    print(json.dumps(result, ensure_ascii=False))
+    return int(isinstance(result, dict) and result.get("ok") is False)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,30 +1,20 @@
 # Paper Review Studio
 
-A reusable agent skill and local visual studio for **multi-agent, chapter-partitioned academic paper polishing**, targeting top-tier venues (USENIX Security, IEEE S&P, CCS, NDSS, NeurIPS, ICML, ICLR, OSDI, SOSP).
+A reusable agent skill and local review studio for Markdown drafts, LaTeX revisions and annotated PDFs. Reviewers can work by chapter, compare saved versions and return margin notes to the author.
 
-Instead of dumping an entire manuscript into one overwhelmed context window or reviewing blind git diffs in a terminal, **Paper Review Studio** pairs **parallel section-dedicated PC reviewers** with a **local Tone UI multi-version visual diff & right-margin annotation web app** and **standalone A4 PDF export**.
+## What's new in v2
 
----
+- **Markdown · `/`** — Compare arbitrary versions from a sticky toolbar. Step through changes with `[` and `]`, search with `⌘K`, `Ctrl+K` or `/`, and keep your place across side-by-side, inline and clean reading modes. Wide tables scroll horizontally, pin the first column and can stack at full width.
+- **LaTeX Diff · `/en`** — Review sections in manuscript order, switch between formatted text and Raw LaTeX, inspect formulas with offline KaTeX and save snapshots. The viewer recognizes simple zero-argument preamble macros.
+- **PDF · `/pdf`** — Compare clean and `latexdiff` redline PDFs. Offline PDF.js renders HiDPI pages with selectable text. Highlight text across two columns, Shift-drag a region, Shift-click a pin or attach a page note. Margin cards follow the selected version. The drawer keeps notes from all versions.
+- **Annotations** — Edit, resolve, reopen, filter and copy notes as Markdown. Each view uses its own workspace file (`user_annotations.json`, `en_annotations.json`, `pdf_annotations.json`). Atomic saves and ETags protect concurrent edits. A stale save gets HTTP 412 so you can review the latest notes before retrying.
+- **Review workflow** — [SKILL.md](./SKILL.md) and the [review prompts](./references/review-prompts.md) cover parallel section review, annotation triage, claim strength, venue style and independent second opinions.
 
-## Highlights
+## Requirements
 
-- **Chapter-Partitioned Parallel PC Reviewers** — Automatically partitions chapters into balanced parts (`part1`..`part4`), assigns one persistent read-only reviewer per part, and routes author margin notes back to the exact reviewer that owns each chapter.
-- **Multi-Pass Specialized Audits** — Built-in prompt library for:
-  1. **Structure & Venue Fit** (benchmarking against real accepted papers)
-  2. **Author Annotation Triage** (pragmatic PC risk trade-offs & compromises)
-  3. **Anti-Hyperbole & Objective Tone** (stripping dramatic verbs and unsupported modifiers)
-  4. **Venue Idiom, Terminology & Grammar** (catching cross-discipline loanwords, translationese, and syntax bugs)
-  5. **Independent No-Prior Second Opinion & Rebuttal**
-- **Tone UI Local Visual Diff & Annotation App** (`scripts/review_server.py`) — Pure Python stdlib server, zero `pip` dependencies:
-  - Arbitrary version comparison (`v1 → v2`, `v4 → v5`, `v1 → v6`, etc.) with **Side-by-Side**, **Inline**, and **Clean** modes + "Only Changes" filter.
-  - **Hot-reloads** `review_config.json` on refresh — snapshot a new `vN` and refresh without restarting the server.
-  - **Full Markdown table & cell-level diffing** (no raw pipe text).
-  - **100% Offline KaTeX** bundled in `assets/katex/` — crisp `$...$` and `$$...$$` math rendering with zero CDN dependency.
-  - **Google-Docs-style Right-Margin Annotation Rail** — highlight any phrase or click `+ 批注` to attach categorized notes persisted live to `user_annotations.json` without distorting side-by-side rows.
-  - Light / Dark mode + 4 accent presets + adaptive SVG favicon.
-- **Standalone Tone UI A4 PDF Export** (`scripts/export_pdf.py`) — Exports any version snapshot to a clean, print-ready A4 PDF via Headless Chrome + bundled offline KaTeX, including automatic wide-table fitting and page numbering.
+Python 3.9+ on macOS or Linux runs the loopback server and source comparisons with the standard library. KaTeX and PDF.js ship locally. Viewing an existing PDF works offline without TeX.
 
----
+For trusted LaTeX projects, install TeX Live with `pdflatex`, the packages your paper uses and BibTeX if needed. Redlines additionally require `latexdiff`. Missing tools produce an error in the build view. A failed rebuild leaves the last good PDF intact. Poppler's `pdfinfo` is optional for page counts. Standalone Markdown PDF export uses Chrome or Chromium.
 
 ## Repository Layout
 
@@ -34,10 +24,13 @@ paper-review-studio/
 ├── scripts/
 │   ├── init_workspace.py         # Scan manuscript, generate review_config.json & v1 snapshot
 │   ├── snapshot_version.py       # Snapshot live manuscript to vN & archive handled annotations
-│   ├── review_server.py          # Tone UI multi-version visual diff + live margin annotation server
+│   ├── review_server.py          # Local Markdown, LaTeX and PDF review server
+│   ├── latex_diff.py             # LaTeX snapshots, section diffs and redline PDFs
 │   └── export_pdf.py             # Standalone Tone UI A4 PDF exporter (Headless Chrome + KaTeX)
 ├── assets/
+│   ├── pdfjs/                    # Offline PDF.js, worker, CMaps and standard fonts
 │   └── katex/                    # Bundled offline KaTeX CSS, JS, and fonts
+├── tests/                        # Standard-library LaTeX regression tests
 └── references/
     └── review-prompts.md         # 5-pass PC reviewer & rebuttal prompt templates
 ```
@@ -63,7 +56,7 @@ git clone https://github.com/Chengxin-Xu/paper-review-studio.git .agents/skills/
 
 ## Standalone CLI Quickstart
 
-You can also run the visual diff studio and PDF exporter directly without an agent:
+Run these commands from the skill directory. Leave the server in its own terminal while you edit and snapshot the manuscript.
 
 ```bash
 # 1. Initialize a review workspace from a directory of chapter .md files
@@ -94,6 +87,33 @@ python3 scripts/export_pdf.py \
 
 ---
 
+### Add LaTeX or an existing PDF
+
+For a new workspace, add `--paper-dir ./tex --page-limit 10` to `init_workspace.py`. Both flags are optional. You can also set `paper_dir`, `venue` and `page_limit` in `review_config.json`. Relative config paths resolve from the workspace. The PDF page-limit hint appears only when a limit is set.
+
+For an existing workspace, supply the directory at launch. The server accepts `--host` (loopback only), `--port`, `--main-tex` (default `main.tex`) and `--pdf` (default `<paper-dir>/main.pdf`). Use `--pdf ./draft.pdf` alone to annotate an existing PDF. With no paper directory or PDF, only Markdown appears.
+
+```bash
+python3 scripts/review_server.py --workspace ./.review-studio --paper-dir ./tex
+```
+
+The LaTeX CLI prints JSON. In a second terminal, run the following from the skill directory. Omit `--paper-dir` if configured in the workspace.
+
+```bash
+python3 scripts/latex_diff.py snapshot --workspace ./.review-studio --paper-dir ./tex
+# Edit the sources and rebuild the PDF before saving the next revision.
+python3 scripts/latex_diff.py snapshot --workspace ./.review-studio --paper-dir ./tex --label "Revised draft"
+python3 scripts/latex_diff.py list --workspace ./.review-studio --paper-dir ./tex
+python3 scripts/latex_diff.py section-diff --workspace ./.review-studio --paper-dir ./tex --base en-v1 --target en-v2
+python3 scripts/latex_diff.py redline --workspace ./.review-studio --paper-dir ./tex --base en-v1 --target live
+```
+
+Use the same `--main-tex` throughout for a different entry file. The parser follows uncommented `\input{...}` and `\include{...}` in order. Without these it tries sorted `sections/*.tex`, then other top-level TeX files, then the entry file's document body.
+
+Snapshot IDs default to `en-v1`, `en-v2` and so on. Set `snapshot_prefix` in the config or pass `--prefix rev-` to `snapshot` for IDs like `rev-1`. Snapshots in `en_versions/` capture TeX sources, referenced bibliographies and the current PDF if present. For a custom PDF, pass `--pdf` to `snapshot` as well. Redlines in `en_diffs/` use the project's current classes, styles and graphics. Keep those resources available. Use `redline --force` to bypass the cache.
+
+Run the parser and cache tests with `python3 -m unittest discover -s tests`. They require only the Python standard library.
+
 ## Workflow Overview（中文简述）
 
 1. **初始化与起服务**：用 `init_workspace.py` 扫描论文各章节生成 `v1` 快照，启动本地 Tone UI 审稿网页（支持任意版本并排 diff、Markdown 表格单元格级 diff、离线 KaTeX 公式、右侧 Google Docs 风格批注栏）。
@@ -108,4 +128,5 @@ python3 scripts/export_pdf.py \
 
 - Visual design tokens inspired by [ToneNote / Tone UI](https://github.com/realchendahuang/tonenote) (Radix Sand palette & restraint-first typography).
 - Math rendering powered by bundled [KaTeX](https://katex.org/) (MIT License).
-- Released under the [MIT License](./LICENSE).
+- PDF rendering uses [PDF.js 4.10.38](https://github.com/mozilla/pdf.js) ([Apache-2.0](./assets/pdfjs/LICENSE)). The bundled [CMaps](./assets/pdfjs/cmaps/LICENSE) and [standard fonts](./assets/pdfjs/standard_fonts/) include their own license notices.
+- Paper Review Studio is released under the [MIT License](./LICENSE).

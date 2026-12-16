@@ -1,24 +1,23 @@
 ---
 name: paper-review-studio
 description: >-
-  Multi-agent, chapter-partitioned academic paper review, iterative visual diffing,
-  live margin annotation, and standalone PDF export workflow for top-tier venues
-  (USENIX Security, IEEE S&P, CCS, NDSS, NeurIPS, ICML, ICLR, OSDI, SOSP).
-  Use when the user wants to polish a multi-chapter Markdown manuscript with parallel
-  section reviewers, inspect version-to-version diffs in a local web UI with right-margin
-  annotations, run anti-hyperbole or venue-idiom audits, or export a clean styled PDF.
+  Review an academic manuscript by chapter with parallel reviewers, compare
+  Markdown and LaTeX versions, annotate PDFs, build redline PDFs, audit claims
+  and venue style, or export a standalone PDF. Use for iterative paper editing,
+  author feedback and visual review of local manuscripts.
 ---
 
 # Paper Review Studio
 
-A structured, multi-version academic manuscript refinement loop combining **parallel chapter-partitioned PC reviewers** with a **local Tone UI visual diff & right-margin annotation web app** and **standalone A4 PDF export**.
+The v2 studio combines chapter-based review with a local Markdown, LaTeX and PDF interface.
 
 ## Prerequisites & Bundled Tools
 
-All helper scripts live relative to this skill directory (Python 3 standard library only; zero `pip` installs required for the web server; Chrome/Chromium required only for PDF export):
+Run the scripts relative to this skill directory with Python 3.9+ on macOS or Linux. The server uses the standard library, bundled offline KaTeX (MIT) and PDF.js 4.10.38 (Apache-2.0). Standalone Markdown PDF export requires Chrome or Chromium.
 
 - [scripts/init_workspace.py](./scripts/init_workspace.py) — scans manuscript chapters, creates `review_config.json`, snapshots `v1`, and partitions chapters into parallel reviewer groups (`part1`..`part4`).
-- [scripts/review_server.py](./scripts/review_server.py) — local HTTP server with Tone UI design system (Light/Dark + 4 accents), arbitrary `vA → vB` side-by-side / inline / clean diff, full Markdown table & cell-level diffing, bundled offline KaTeX math rendering (`assets/katex/`), and Google-Docs-style right-margin annotations persisted to `user_annotations.json`. Hot-reloads `review_config.json` on every page refresh.
+- [scripts/review_server.py](./scripts/review_server.py) — serves Markdown (`/`), LaTeX Diff (`/en`) and PDF (`/pdf`). Reads updated version labels on refresh.
+- [scripts/latex_diff.py](./scripts/latex_diff.py) — discovers sections from LaTeX inputs, reads simple macros and manages snapshots, source comparisons and redline PDFs.
 - [scripts/snapshot_version.py](./scripts/snapshot_version.py) — snapshots live manuscript files into `versions/vN/`, updates version labels, and optionally archives handled annotations.
 - [scripts/export_pdf.py](./scripts/export_pdf.py) — exports any version snapshot to a standalone Tone UI styled A4 PDF via Headless Chrome + bundled offline KaTeX.
 - [references/review-prompts.md](./references/review-prompts.md) — ready-to-use prompt templates for all 5 review passes.
@@ -59,6 +58,24 @@ Tell the user the local URL (`http://127.0.0.1:18765/`). Keep this server runnin
 
 ---
 
+### Optional LaTeX and PDF review
+
+- Add `--paper-dir <tex-dir>` and optionally `--page-limit <pages>` at initialization. The initializer saves these settings in `review_config.json`. For existing workspaces, pass `--paper-dir` at launch or set `paper_dir` in the config. Set `venue` and `page_limit` for a venue-specific PDF hint.
+- With no LaTeX directory or PDF, use Markdown at `/`. For a standalone PDF, start the server with `--pdf <file>`. The default PDF is `<paper-dir>/main.pdf`. Pass the same `--main-tex <name>` to the server and LaTeX CLI if the entry file differs from `main.tex`.
+- At `/en`, check section order, rendered formulas and the Raw LaTeX toggle. Compare two snapshots or a snapshot against `live`. Use `/pdf` to inspect the actual layout, switch between clean and redline PDFs and annotate text, Shift-dragged boxes, Shift-click pins or whole pages.
+- Only build trusted projects. A locked rebuild uses TeX Live (`pdflatex` and BibTeX when needed) and replaces the live PDF after success. Redline builds also need `latexdiff`. Existing PDFs, snapshots and text comparisons work without these tools.
+- Rebuild before snapshotting when the PDF should match new sources. Styles, classes and images remain shared with the live project. Defaults are `en-v1`, `en-v2` and so on. Customize with `--prefix` or the `snapshot_prefix` config field.
+
+With `paper_dir` configured, run these commands from the skill directory. The second snapshot follows an edit and rebuild.
+
+```bash
+python3 scripts/latex_diff.py snapshot --workspace <workspace>
+python3 scripts/latex_diff.py snapshot --workspace <workspace> --label "Revised draft"
+python3 scripts/latex_diff.py list --workspace <workspace>
+python3 scripts/latex_diff.py section-diff --workspace <workspace> --base en-v1 --target en-v2
+python3 scripts/latex_diff.py redline --workspace <workspace> --base en-v1 --target live
+```
+
 ### Stage 1: Partitioned Parallel PC Review (Pass 1 — Structure & Venue Fit)
 
 Read `review_config.json` to see the `part1`..`part4` chapter grouping (typically: Part 1 = Abstract/Intro/Background, Part 2 = Threat Model/System Design, Part 3 = Evaluation, Part 4 = Discussion/Related Work/Conclusion/Ethics).
@@ -79,9 +96,9 @@ python3 <skill-dir>/scripts/snapshot_version.py \
 ### Stage 2: Visual Diff & Author Margin Annotation Loop (Pass 2)
 
 1. Invite the user to open/refresh `http://127.0.0.1:18765/` (defaults to the latest two versions, e.g. `v1 → v2`).
-2. The user reviews the side-by-side diff, highlights text or clicks `+ 批注` on any paragraph/table, and saves annotations directly into `<workspace>/user_annotations.json`.
+2. Use the sticky version picker, `[` / `]` for changes and `⌘K` / `Ctrl+K` / `/` for search. Reading position follows mode changes. Scroll wide tables with the first column pinned or stack both versions. Select text or use a paragraph button to annotate. Resolve, reopen, filter or copy notes as Markdown.
 3. When the user says they finished annotating (e.g. "看下我的批注" / "check my notes"):
-   - Read `<workspace>/user_annotations.json`.
+   - Read the relevant workspace files. Markdown uses `user_annotations.json`, LaTeX uses `en_annotations.json`, and PDF uses `pdf_annotations.json`. Match notes to their comparison or PDF version. If an ETag conflict returns HTTP 412, reconcile the latest notes before retrying.
    - Group annotations by `part` / `chapter`.
    - Route each group back to its **existing section reviewer** using **Prompt Template 2 (Author Annotation Evaluation)** from [references/review-prompts.md](./references/review-prompts.md).
    - Separate items into:
@@ -140,4 +157,4 @@ python3 <skill-dir>/scripts/export_pdf.py \
 - **Never overwrite previous snapshots** unless the user explicitly asks to fold edits into the current version; new versions let the user compare any `vA → vB` pair in the UI.
 - **Keep section reviewers strictly read-only** — only the coordinator edits live manuscript files, preventing merge conflicts and preserving cross-chapter consistency.
 - **No-prior rule for second opinions** — when consulting an outside model, provide raw manuscript text and the design question without leaking prior conclusions.
-- **Archive handled annotations** via `--archive-annotations` so old notes never linger on newer versions.
+- **Archive handled Markdown annotations** with `--archive-annotations`. LaTeX and PDF notes remain in their own files.

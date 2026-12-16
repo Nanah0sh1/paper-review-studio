@@ -66,10 +66,14 @@ def main():
     ap.add_argument("--pattern", default="*.md", help="Glob pattern inside --source directory (default: *.md).")
     ap.add_argument("--title", default="Paper Manuscript", help="Display title shown in the review UI and PDF masthead.")
     ap.add_argument("--venue", default="Top-Venue Draft", help="Target venue label (e.g., USENIX Security, NeurIPS, S&P).")
+    ap.add_argument("--paper-dir", help="Optional LaTeX source directory for /en and /pdf.")
+    ap.add_argument("--page-limit", type=int, help="Optional venue limit for body pages.")
     ap.add_argument("--v1-label", default="v1 · Initial Draft", help="Label for the initial v1 snapshot.")
     ap.add_argument("--parts", type=int, default=4, help="Number of parallel reviewer groups to partition chapters into (default: 4).")
     ap.add_argument("--force", action="store_true", help="Overwrite existing review_config.json and v1 snapshot.")
     args = ap.parse_args()
+    if args.page_limit is not None and args.page_limit < 1:
+        ap.error("--page-limit must be a positive integer")
 
     source_dir, files = discover_files(args.source, args.pattern)
     ws = os.path.abspath(args.workspace)
@@ -108,6 +112,10 @@ def main():
         },
         "chapters": chapters,
     }
+    if args.paper_dir:
+        config["paper_dir"] = os.path.abspath(os.path.expanduser(args.paper_dir))
+    if args.page_limit is not None:
+        config["page_limit"] = args.page_limit
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(config, f, ensure_ascii=False, indent=2)
 
