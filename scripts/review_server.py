@@ -1139,6 +1139,306 @@ async function saveSnapshot(button) {
 """
 
 
+# All three views share the same compact navigation, touch targets and selection actions.
+MOBILE_STYLE = """
+.topbar .mobile-nav, .topbar .mobile-more, .nav-close, .nav-backdrop,
+#sel-bubble .sel-preview, #sel-bubble .sel-dismiss { display:none; }
+#sel-bubble button { border:0; background:none; color:inherit; padding:0; cursor:pointer; font:inherit; }
+#sel-bubble .sel-action { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
+@media (max-width:960px) {
+  .topbar .mobile-nav, .nav-close { display:inline-flex; flex:none; }
+  .topbar .mobile-nav, .nav-close, .sidebar :is(button,.tone-seg-item,.nav-item) {
+    min-height:36px; min-width:36px; }
+  .topbar .mobile-nav { font-size:18px; }
+  .nav-close { margin-left:auto; }
+  .sb-brand > div { min-width:0; overflow-wrap:anywhere; }
+  body.nav-open { overflow:hidden; }
+  aside.sidebar { display:none; position:fixed; z-index:55; inset:0 auto auto 0; width:min(320px,86vw);
+    height:100dvh; box-shadow:var(--tone-shadow-popover); padding-bottom:env(safe-area-inset-bottom);
+    overflow:auto; overscroll-behavior:contain; }
+  aside.sidebar > * { flex-shrink:0; }
+  aside.sidebar .sb-nav { min-height:96px; }
+  body.nav-open aside.sidebar { display:flex; animation:slide-nav .18s ease-out; }
+  body.nav-open .nav-backdrop { display:block; position:fixed; inset:0; background:var(--tone-scrim); z-index:54; }
+  .sidebar .studio-switch { grid-template-columns:1.2fr 1fr .8fr; }
+  .sidebar .studio-switch a { white-space:normal; overflow-wrap:anywhere; height:auto; }
+  @keyframes slide-nav { from { transform:translateX(-100%); } }
+}
+@media (pointer:coarse), (max-width:720px) {
+  #sel-bubble { top:auto !important; left:50% !important; transform:translateX(-50%);
+    bottom:calc(14px + env(safe-area-inset-bottom)); width:min(440px,100vw - 24px);
+    height:auto; padding:6px 7px 6px 16px; gap:10px; z-index:48; border-radius:28px;
+    background:var(--tone-bg-surface); border:1px solid var(--tone-border-strong);
+    box-shadow:var(--tone-shadow-popover); color:var(--tone-ink); font-size:14px; }
+  #sel-bubble .sel-preview { display:block; flex:1; font-size:13px; overflow:hidden;
+    white-space:nowrap; text-overflow:ellipsis; color:var(--tone-ink-muted); }
+  #sel-bubble .sel-action { border-radius:20px; background:var(--tone-primary);
+    color:var(--tone-ink-on-primary); min-height:38px; padding-inline:14px; }
+  #sel-bubble .sel-dismiss { display:block; width:36px; height:36px; flex:none; }
+  #sel-bubble :is(svg,.sel-action span) { display:none; }
+  #sel-bubble .sel-action::before { content:"+"; }
+  .pdf-page-stage { touch-action:manipulation; }
+}
+@media (max-width:720px) {
+  body { -webkit-text-size-adjust:100%; }
+  body:has(dialog[open], .drawer.open, .modal-scrim.open, .modal-scrim[style*="flex"]) { overflow:hidden; }
+  aside.sidebar { max-height:85dvh; border-bottom-right-radius:20px; }
+  :is(input,textarea,select), .edit-mirror { font-size:16px !important; }
+  :is(button,select,input,.tone-btn,.tone-seg-item,.tone-switch-wrap) { min-height:36px; min-width:36px; }
+  :is(button,.tone-btn,.tone-seg-item) { touch-action:manipulation; }
+  body header.topbar { height:52px; min-height:52px; flex:none; flex-wrap:nowrap; display:grid;
+    grid-template-columns:38px minmax(0,1fr) auto 38px; padding:5px 9px; gap:6px; overflow:visible;
+    align-items:center; white-space:nowrap; }
+  body header.topbar > .tb-group { min-width:0; justify-content:center; flex-wrap:nowrap; }
+  body header.topbar .tone-btn:is(.mobile-nav,.mobile-more) { display:inline-flex; width:38px;
+    height:38px; font-size:19px; padding:0; border:0; background:none; box-shadow:none; }
+  body header.topbar .tone-btn.mobile-more { font-size:24px; }
+  body header.topbar > .tb-group:has(> .tb-divider:only-child) { display:none; }
+  body header.topbar .tone-btn:has(#total-cnt) { gap:5px; padding:0 10px; font-size:13px;
+    border-radius:18px; white-space:nowrap; }
+  body header.topbar .tone-btn:has(#total-cnt) svg { display:none; }
+  body header.topbar #md-pair { padding:0 9px; min-width:0; max-width:100%; height:38px;
+    font-size:14px; gap:4px; border-radius:12px; }
+  #md-pair span { overflow:hidden; text-overflow:ellipsis; }
+  #md-pair svg { flex:none; }
+  .topbar .tone-seg:has(#mode-clean) { padding:2px; border-radius:24px; }
+  body header.topbar :is(#mode-clean,#mode-redline) { height:36px; font-size:14px;
+    padding:0 clamp(9px,3vw,18px); border-radius:22px; }
+  .topbar :is(.tb-divider,kbd), .kbd-hint, #mobile-tools kbd { display:none; }
+  .topbar #md-versions, .topbar #md-find { left:8px; right:8px; width:auto; max-width:none;
+    max-height:75dvh; overflow:auto; overscroll-behavior:contain; }
+  #md-find #md-query { width:0; min-width:0; flex:1; }
+  #md-versions .tone-seg-item { white-space:normal; height:auto; overflow-wrap:anywhere; }
+  #mobile-tools { position:fixed; inset:auto 0 0; width:min(100vw,500px); margin:0 auto;
+    max-width:100vw; max-height:85dvh; padding:14px 18px calc(18px + env(safe-area-inset-bottom));
+    overflow:auto; overscroll-behavior:contain; background:var(--tone-bg-surface); color:var(--tone-ink);
+    border:1px solid var(--tone-border); border-radius:24px 24px 0 0; box-shadow:var(--tone-shadow-popover); }
+  #mobile-tools[open] { display:grid; gap:14px; animation:sheet-up .18s ease-out; }
+  @keyframes sheet-up { from { transform:translateY(24px); opacity:.4; } }
+  #mobile-tools::backdrop { background:var(--tone-scrim); backdrop-filter:blur(3px); }
+  #mobile-tools .tools-head, #mobile-tools .tools-row, #mobile-tools .tb-group {
+    display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; }
+  #mobile-tools .tools-head { font-size:16px; }
+  #mobile-tools .tools-row + .tools-row { border-top:1px solid var(--tone-border); padding-top:14px; }
+  #mobile-tools .tools-row > *, #mobile-tools .tb-group > * { flex:1; min-width:0; }
+  #mobile-tools .tools-row > :is(.tone-seg,.tb-group), #mobile-tools #pdf-ver { flex:1 0 100%; }
+  #mobile-tools .tone-seg { display:flex; background:var(--tone-rail); border-radius:24px; padding:3px; }
+  #mobile-tools .tone-seg-item { flex:1; font-size:14px; padding:0 5px; height:38px; border-radius:20px; }
+  #mobile-tools .tone-btn, #mobile-tools select { height:40px; border-radius:11px;
+    font-size:14px; padding-inline:9px; white-space:nowrap; text-decoration:none; }
+  #mobile-tools .tone-btn[data-size=icon] { flex:none; width:40px; }
+  #mobile-tools .tone-switch-wrap { justify-content:center; }
+  #mobile-tools .tone-switch { width:44px; padding:4px; min-height:26px; }
+  #mobile-tools .tone-switch::before { content:""; position:absolute; inset:-6px 0; }
+  #mobile-tools .md-step { justify-content:space-between; flex:2; }
+  #mobile-tools [hidden] { display:none; }
+  #mobile-tools #redline-controls span { flex:none; }
+  #mobile-tools #btn-redline { flex-basis:100%; }
+  #mobile-tools button:disabled { opacity:.45; }
+  .modal-scrim { padding:10px; }
+  .modal-panel, .drawer, dialog.edit-panel { max-height:85dvh; max-width:calc(100vw - 20px);
+    padding-bottom:calc(14px + env(safe-area-inset-bottom)); overflow:auto; overscroll-behavior:contain; }
+  .modal-panel { padding-inline:14px; overflow-wrap:anywhere; }
+  .modal-panel > * { flex-shrink:0; }
+  .modal-foot { justify-content:flex-end; }
+  #modal-quote { max-height:18dvh; }
+  .drawer { inset:auto 0 0 auto; width:min(100vw,440px); max-width:100vw; height:85dvh;
+    border-radius:20px 20px 0 0; }
+  .drawer-hdr, .drawer-subbar, .md-filter-bar { flex-wrap:wrap; padding-inline:12px; }
+  .drawer-body { min-height:0; }
+  .drawer-body > * { flex-shrink:0; }
+  .drawer .annot-hdr { flex-wrap:wrap; }
+  #toast { left:12px; right:12px; bottom:calc(14px + env(safe-area-inset-bottom));
+    max-width:calc(100vw - 24px); white-space:normal; transform:none; text-align:center; justify-content:center; }
+  #toast-msg { white-space:normal; }
+  .stage-grid:has(.content-well) { padding:10px 8px 70px; }
+  body .content-well .chap { padding:14px 10px; border-radius:16px; }
+  .chap-hdr { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px;
+    padding-bottom:10px; margin-bottom:8px; }
+  .chap-hdr-left { flex-direction:column; gap:4px; }
+  .chap-title { font-size:17px; overflow-wrap:anywhere; }
+  .chap-hdr-right { grid-column:1 / -1; font-size:12px; }
+  .chap-hdr .file-edit { padding-inline:8px; }
+  body .content-well .para:not(.role-table) { padding:7px 40px 7px 8px; min-height:44px;
+    font-size:16px; line-height:1.78; overflow-wrap:anywhere; }
+  body .content-well .para:has(.edit-trigger):not(.role-table,.role-h1,.role-h2,.role-h3,.role-section,.role-subsection) {
+    min-height:76px; }
+  body .content-well .para:is(.role-h1,.role-h2,.role-h3,.role-section,.role-subsection) {
+    padding-right:78px; min-height:46px; }
+  .content-well :is(.note-trigger,.edit-trigger) { opacity:1; width:36px; padding:0; border:0;
+    box-shadow:none; background:none; font-size:12px; color:var(--tone-ink-muted); }
+  .content-well .para :is(.note-trigger,.edit-trigger) { right:0; top:2px; }
+  .content-well .para .edit-trigger { top:38px; }
+  .content-well .para:is(.role-h1,.role-h2,.role-h3,.role-section,.role-subsection,.role-table) .edit-trigger {
+    top:2px; right:38px; }
+  .content-well .para:has(.has-annot-dot):not(.role-table) { padding-bottom:38px; }
+  .content-well .para .has-annot-dot { top:auto; bottom:0; right:0; height:36px; }
+  .content-well .para:has(.has-annot-dot) .edit-trigger { top:2px; right:38px; }
+  body .content-well .para:has(.has-annot-dot):not(.role-table) { padding-right:78px; min-height:78px; }
+  .content-well .para.role-table { padding:40px 0 5px; }
+  .content-well .role-table .has-annot-dot { top:0; bottom:auto; right:76px; }
+  .content-well .md-table-tools { height:36px; }
+  .content-well :is(pre,.katex-display) { max-width:100%; overflow-x:auto; }
+  .edit-panel, dialog.edit-panel { padding-inline:10px; min-width:0; }
+  .edit-panel textarea, .edit-panel .edit-mirror { padding:10px 8px 10px 40px; line-height:24px; }
+  .edit-mirror div { min-height:24px; }
+  .edit-mirror div:before { left:-40px; width:31px; }
+  .edit-foot { justify-content:flex-end; gap:6px; }
+  .edit-foot button { padding-inline:9px; font-size:13px; }
+  .edit-row .edit-panel { position:sticky; left:0; width:calc(100vw - 62px); }
+  .stage-scroll { min-width:0; width:100%; scrollbar-gutter:auto; overscroll-behavior-x:contain;
+    -webkit-overflow-scrolling:touch; }
+  #scrollport .stage-grid { --stage-pad:8px; padding-block:10px 60px; }
+  .pdf-page-hdr { position:sticky; left:8px; width:min(100%,100vw - 18px); }
+  .pdf-annot-badge { min-height:0; min-width:0; }
+  .pdf-annot-badge::after { content:""; position:absolute; inset:-10px; }
+}
+"""
+
+
+MOBILE_CLIENT = r"""
+const phone = matchMedia('(max-width:720px)');
+const coarse = matchMedia('(pointer:coarse)');
+const touchUI = () => phone.matches || coarse.matches;
+
+// Native touch selection menus stay above the text. The annotation action
+// remains reachable below it, including after a handle is dragged.
+function selectionActions(read, commit, dismiss) {
+  const bar = document.getElementById('sel-bubble');
+  const preview = document.createElement('span');
+  preview.className = 'sel-preview';
+  const close = document.createElement('button');
+  close.className = 'sel-dismiss';
+  close.setAttribute('aria-label','取消选中');
+  close.textContent = '✕';
+  bar.prepend(preview);
+  bar.append(close);
+  bar.onmousedown = e => e.preventDefault();
+  bar.querySelector('.sel-action').onclick = commit;
+  close.onclick = () => {
+    dismiss();
+    getSelection()?.removeAllRanges();
+  };
+  let timer;
+  document.addEventListener('selectionchange', () => {
+    if (!touchUI()) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      dismiss();
+      if (!document.querySelector('#mobile-tools[open],.nav-open,.shell[inert],.edit-panel')) read();
+    }, 140);
+  });
+  return quote => {
+    if (touchUI()) document.getElementById('toast').classList.remove('show');
+    preview.textContent = quote.replace(/\s+/g,' ').slice(0,72);
+  };
+}
+
+function mobileControls(pdf, linkRedline = false) {
+  const $ = id => document.getElementById(id);
+  const bar = document.querySelector('header.topbar');
+  const side = document.querySelector('aside.sidebar');
+  const tablet = matchMedia('(max-width:960px)');
+  side.id = 'studio-nav';
+  bar.insertAdjacentHTML('afterbegin', '<button class="tone-btn mobile-nav" data-variant="ghost" data-size="icon" aria-label="切换视图与章节" aria-controls="studio-nav" aria-expanded="false">☰</button>');
+  bar.insertAdjacentHTML('beforeend', '<button class="tone-btn mobile-more" data-variant="ghost" data-size="icon" aria-label="更多控制" aria-controls="mobile-tools" aria-expanded="false">⋯</button>');
+  side.querySelector('.sb-brand').insertAdjacentHTML('beforeend',
+    '<button class="tone-btn nav-close" data-size="icon" data-variant="ghost" aria-label="关闭导航">✕</button>');
+  const nav = bar.querySelector('.mobile-nav'), more = bar.querySelector('.mobile-more');
+  const back = document.createElement('div');
+  back.className = 'nav-backdrop';
+  side.before(back);
+  function showNav(open) {
+    document.body.classList.toggle('nav-open', open);
+    nav.setAttribute('aria-expanded', open);
+    document.querySelector('.main-col').inert = open;
+    (open ? side.querySelector('.nav-close') : nav).focus({preventScroll:true});
+  }
+  nav.onclick = () => showNav(true);
+  back.onclick = () => showNav(false);
+  side.addEventListener('click', e => {
+    if (tablet.matches && e.target.closest('.nav-close, a, .page-chip, .outline-item')) showNav(false);
+  }, true);
+  tablet.addEventListener('change', () => { if (!tablet.matches) showNav(false); });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && document.body.classList.contains('nav-open')) showNav(false);
+  });
+
+  const sheet = document.createElement('dialog');
+  sheet.id = 'mobile-tools';
+  sheet.setAttribute('aria-labelledby','tools-title');
+  sheet.innerHTML = '<div class="tools-head"><strong id="tools-title">更多控制</strong>' +
+    '<button class="tone-btn" data-variant="ghost" data-size="icon" aria-label="关闭更多控制">✕</button></div>';
+  document.body.append(sheet);
+  more.onclick = () => {
+    sheet.showModal();
+    more.setAttribute('aria-expanded', true);
+  };
+  sheet.onclose = () => more.setAttribute('aria-expanded', false);
+  // Close before dispatching a command so search can focus the live input.
+  sheet.addEventListener('click', e => {
+    const bounds = sheet.getBoundingClientRect();
+    const outside = e.target === sheet && (e.clientY < bounds.top || e.clientX < bounds.left || e.clientX > bounds.right);
+    if (outside || e.target.closest('a,button:not([onclick^="stepZoom"])')) sheet.close();
+  }, true);
+  sheet.onchange = e => { if (e.target === $('zoom-select')) sheet.close(); };
+
+  // Move actual toolbar elements, preserving handlers, selected values and
+  // disabled states. Mark their slots for restoration on rotation or resize.
+  const slots = new Map();
+  function group(...controls) {
+    const row = document.createElement('div');
+    row.className = 'tools-row';
+    for (const control of controls.filter(Boolean)) {
+      const slot = document.createComment('toolbar');
+      control.before(slot);
+      slots.set(control, slot);
+      row.append(control);
+    }
+    if (row.childElementCount) sheet.append(row);
+    return row;
+  }
+  function adapt() {
+    if (pdf) {
+      $('mode-clean').textContent = phone.matches ? '纯净' : '纯净 PDF';
+      $('mode-redline').textContent = phone.matches ? '红线' : '红线 Diff';
+      $('zoom-select').querySelector('[value="1.85"]').textContent = phone.matches ? '栏宽 (185%)' : '185%';
+    }
+    if (!phone.matches) {
+      sheet.close();
+      for (const [control, slot] of slots) {
+        if (sheet.contains(control)) slot.replaceWith(control);
+        else slot.remove();
+      }
+      slots.clear();
+      sheet.querySelectorAll('.tools-row').forEach(row => row.remove());
+      return;
+    }
+    if (slots.size) return;
+    if (pdf) {
+      group($('clean-controls'), $('redline-controls'));
+      group($('tool-text').parentElement);
+      const zoom = $('zoom-select');
+      group(zoom.previousElementSibling, zoom, zoom.nextElementSibling);
+      group($('pdf-download'));
+    } else {
+      group($('btn-inline').parentElement, $('en-raw'), $('sw-changes').parentElement);
+      group(bar.querySelector('.md-step'), $('md-search'));
+      const actions = group($('md-snapshot'), $('en-snapshot')?.parentElement);
+      if (linkRedline) {
+        actions.insertAdjacentHTML('beforeend',
+          '<a class="tone-btn" data-variant="secondary" href="/pdf?mode=redline">查看红线 PDF</a>');
+        if (!actions.isConnected) sheet.append(actions);
+      }
+    }
+  }
+  // Let the intermediate-width snapshot controls settle before collecting them.
+  phone.addEventListener('change', () => requestAnimationFrame(adapt));
+  adapt();
+}
+"""
+
+
 MD_STYLE = r"""
 /* Shared text review tools and reading layout. */
 html { scroll-behavior:auto; overflow-anchor:none; }
@@ -1147,9 +1447,6 @@ aside.sidebar { width:256px; }
 .sb-brand { padding:14px 14px 10px; border-bottom:1px solid var(--tone-border); }
 .sb-brand-title { font-size:14px; }
 .sb-brand-ver { font-size:11.5px; }
-.studio-mobile { display:none; }
-.studio-mobile .studio-switch { margin:0; }
-.studio-mobile .studio-switch a { font-size:11px; padding-inline:5px; }
 .nav-item { gap:5px; }
 .nav-title { white-space:normal; overflow-wrap:anywhere; }
 .nav-stat { font-variant-numeric:tabular-nums; }
@@ -1267,14 +1564,7 @@ aside.margin-rail { transition:none; }
   .stage-grid { padding:14px 12px 60px; }
   .chap { padding:16px; }
 }
-@media (max-width:960px) { .studio-mobile { display:inline-flex; } }
 @media (max-width:720px) {
-  .topbar { padding:6px; }
-  .topbar .tone-btn { padding-inline:7px; }
-  .topbar .tb-group { flex-wrap:wrap; }
-  .topbar kbd { display:none; }
-  .chap { padding:10px; }
-  .clean-para:not(.role-table) { padding:5px 35px 5px 6px; }
   .view-sbs { overflow-x:auto; }
   table.sbs { min-width:680px; }
 }
@@ -1700,7 +1990,6 @@ MD_CLIENT = r"""
   const [versions, tools] = all('.tb-group', bar);
   const modes = tools.querySelector('.tone-seg');
   const notesButton = $('total-cnt').closest('button');
-  const mobile = bar.querySelector('.studio-mobile');
   versions.id = 'md-versions';
   versions.classList.add('md-popover');
   versions.hidden = true;
@@ -1713,9 +2002,8 @@ MD_CLIENT = r"""
   const left = document.createElement('div');
   left.className = 'tb-group';
   left.innerHTML = `<button class="tone-btn" id="md-pair" data-variant="secondary"
-    aria-controls="md-versions" aria-expanded="false">${base} → ${target} ${arrow(90)}</button>`;
+    aria-controls="md-versions" aria-expanded="false"><span>${base} → ${target}</span> ${arrow(90)}</button>`;
   left.append(versions, modes, tools.querySelector('.tone-switch-wrap'));
-  if (mobile) left.prepend(mobile);
   tools.querySelector('.tb-divider').remove();
   tools.insertAdjacentHTML('afterbegin', `
     <div class="md-step" role="group" aria-label="浏览改动">
@@ -1778,7 +2066,7 @@ MD_CLIENT = r"""
   });
 
   // Track a stable block identifier across layout changes, not an absolute Y.
-  let mode = localStorage.getItem(MODE_KEY) || 'sbs';
+  let mode = preferredMode();
   let only = localStorage.getItem(CHANGES_KEY) === '1';
   let blocks = [], changes = [], current = -1, frame = 0;
   const chapters = all('.chap', main);
@@ -1843,7 +2131,7 @@ MD_CLIENT = r"""
     if (!frame) frame = requestAnimationFrame(syncPosition);
   }
   window.addEventListener('scroll', () => {
-    bubble.style.display = 'none';
+    if (!touchUI()) bubble.style.display = 'none';
     schedulePosition();
   }, {passive:true});
   navLinks.forEach((link, id) => {
@@ -1892,6 +2180,7 @@ MD_CLIENT = r"""
     displayMode(next);
     updateView();
   });
+  phone.addEventListener('change', () => window.setMode(preferredMode()));
   window.toggleOnlyChanges = force => keepPlace(() => {
     only = typeof force === 'boolean' ? force : !only;
     displayChanges(only);
@@ -2574,7 +2863,6 @@ def render_html(base_v, target_v, all_vs, diff=None, labels=None, sources=None):
     route = "/en" if latex else "/"
     tabs = tab_labels(cfg)
     switcher = studio_switch(route, tabs)
-    mobile = f'<div class="studio-mobile">{switcher}</div>' if switcher else ""
     tags = EN_TAGS if latex else MD_TAGS
     chips = "".join(f'<button type="button" class="tag-chip tone-pressable" data-tag="{t}">{t}</button>'
                     for t in tags)
@@ -3624,12 +3912,12 @@ kbd {{
 }}
 .toast.show {{ opacity: 1; transform: translate3d(0, 0, 0); }}
 
-@media (max-width: 960px) {{ aside.sidebar {{ display: none; }} }}
 @media (prefers-reduced-motion: reduce) {{ *, *::before, *::after {{ transition-duration: 0.01ms !important; scroll-behavior: auto !important; }} }}
 {SWITCH_STYLE}
 {MD_STYLE}
 {EN_STYLE if latex else ""}
 {EDIT_STYLE}
+{MOBILE_STYLE}
 </style>
 </head>
 <body class="{'en-review' if latex else ''}">
@@ -3669,7 +3957,6 @@ kbd {{
 
   <div class="main-col">
     <header class="topbar tone-glass-bar">
-      {mobile}
       <div class="tb-group">
         <div class="tone-seg" role="navigation" aria-label="快捷版本对">
           {"".join(quick_pairs)}
@@ -3710,7 +3997,7 @@ kbd {{
   </div>
 </div>
 
-<div id="sel-bubble" class="tone-glass-floating tone-pressable">{ICON_MSG}<span>批注选中</span></div>
+<div id="sel-bubble" class="tone-glass-floating"><button class="sel-action">{ICON_MSG}批注选中</button></div>
 
 <div id="modal-bg" class="modal-scrim" onclick="if(event.target===this) closeComposer()">
   <div class="modal-panel tone-glass-floating" role="dialog" aria-modal="true" aria-labelledby="modal-title">
@@ -3749,7 +4036,13 @@ kbd {{
 const META = {meta_json};
 const EDIT = {edit_json};
 const isLatex = {json.dumps(latex)};
-const MODE_KEY = isLatex ? 'prs_en_diff_mode' : 'prs_diff_mode';
+{MOBILE_CLIENT}
+const desktopModeKey = isLatex ? 'prs_en_diff_mode' : 'prs_diff_mode';
+const modeKey = () => desktopModeKey + (phone.matches ? '_mobile' : '');
+function preferredMode() {{
+  const saved = localStorage.getItem(modeKey());
+  return ['sbs','inline','clean'].includes(saved) ? saved : phone.matches ? 'inline' : 'sbs';
+}}
 const CHANGES_KEY = isLatex ? 'prs_en_only_changes' : 'prs_only_changes';
 const NOTES_URL = isLatex ? '/api/en-annotations' : '/api/annotations';
 const DEFAULT_TAG = document.querySelector('.tag-chip').dataset.tag;
@@ -3802,7 +4095,7 @@ function goCompare() {{
 }}
 
 function displayMode(mode) {{
-  localStorage.setItem(MODE_KEY, mode);
+  localStorage.setItem(modeKey(), mode);
   ['sbs', 'inline', 'clean'].forEach(m => {{
     const el = document.getElementById('btn-' + m);
     if (el) el.setAttribute('data-active', m === mode ? 'true' : 'false');
@@ -3823,7 +4116,7 @@ function displayChanges(force) {{
 }}
 
 function getVisibleAnchor(pid) {{
-  const mode = localStorage.getItem(MODE_KEY) || 'sbs';
+  const mode = preferredMode();
   const viewCls = mode === 'sbs' ? '.view-sbs' : (mode === 'inline' ? '.view-inline' : '.view-clean');
   const el = document.querySelector(`${{viewCls}} [data-pid="${{pid}}"]`);
   if (el && el.offsetParent !== null) return el;
@@ -3932,8 +4225,8 @@ document.addEventListener('keydown', e => {{
 
 const bubble = document.getElementById('sel-bubble');
 let pendingSel = null;
-document.addEventListener('mouseup', e => {{
-  if (e.target.closest('#sel-bubble, .edit-panel') || document.getElementById('modal-bg').style.display === 'flex') return;
+function readSelection() {{
+  if (document.getElementById('modal-bg').style.display === 'flex') return;
   const sel = window.getSelection();
   const txt = sel ? sel.toString().trim() : '';
   if (txt.length >= 2) {{
@@ -3943,19 +4236,26 @@ document.addEventListener('mouseup', e => {{
     if (wrap) {{
       const rect = sel.getRangeAt(0).getBoundingClientRect();
       pendingSel = {{ pid: wrap.dataset.pid, quote: txt.slice(0, 220) }};
+      previewQuote(pendingSel.quote);
       bubble.style.left = Math.min(window.innerWidth - 140, Math.max(12, rect.left + rect.width / 2 - 54)) + 'px';
       bubble.style.top = Math.max(12, rect.top - 42) + 'px';
       bubble.style.display = 'inline-flex';
       return;
     }}
   }}
+  clearSelectionBar();
+}}
+function clearSelectionBar() {{
+  pendingSel = null;
   bubble.style.display = 'none';
-}});
-
-bubble.addEventListener('mousedown', e => {{
-  e.preventDefault();
-  bubble.style.display = 'none';
+}}
+const previewQuote = selectionActions(readSelection, () => {{
   if (pendingSel) openComposer(pendingSel.pid, pendingSel.quote);
+  clearSelectionBar();
+  getSelection()?.removeAllRanges();
+}}, clearSelectionBar);
+document.addEventListener('mouseup', e => {{
+  if (!touchUI() && !e.target.closest('#sel-bubble, .edit-panel')) readSelection();
 }});
 
 /* Scroll-spy active chapter highlight */
@@ -3984,6 +4284,7 @@ syncThemeUI();
 {SNAPSHOT_CLIENT if latex else ""}
 {MD_CLIENT}
 {EDIT_CLIENT}
+mobileControls(false, {json.dumps(not latex and has_source())});
 {THEME_SYNC}
 </script>
 </body>
@@ -4002,6 +4303,8 @@ def render_pdf_html() -> str:
         "SWITCH": studio_switch("/pdf", tabs),
         "TAB": tabs["/pdf"],
         "SWITCHSTYLE": SWITCH_STYLE,
+        "MOBILESTYLE": MOBILE_STYLE,
+        "MOBILECLIENT": MOBILE_CLIENT,
         "TITLE": html.escape(doc_title),
         "VENUE": html.escape(" · ".join(filter(None, [venue, "LaTeX PDF" if has_source() else "PDF"]))),
         "HINT": html.escape(hint.strip()),
@@ -4308,7 +4611,6 @@ aside.sidebar {
 
 /* The paper and rail share a scrollport so large zoom levels never cover the rail. */
 .stage-scroll { flex: 1; overflow: auto; overflow-anchor: none; scrollbar-gutter: stable; }
-.topbar .mobile-nav { display:none; }
 .stage-grid { --rail-width: 300px; --stage-gap: 20px; --stage-pad: 24px; }
 .stage-grid {
   display: grid; grid-template-columns: minmax(max-content, 1fr) var(--rail-width);
@@ -4355,7 +4657,8 @@ aside.sidebar {
 .textLayer ::selection { background: rgba(0, 112, 204, 0.28); }
 .textLayer br::selection { background: transparent; }
 body.tool-box .textLayer, body.tool-box .pdf-annot-badge { pointer-events: none; }
-body.tool-box .pdf-page-stage { cursor: crosshair; touch-action: none; user-select: none; }
+body.tool-box .pdf-page-stage { cursor:crosshair; user-select:none; -webkit-user-select:none; }
+body.tool-box .annot-layer { pointer-events:auto; touch-action:none; -webkit-touch-callout:none; }
 .page-error { position:absolute; z-index:4; top:20px; left:20px; color:#a11; background:#fff; }
 
 /* Annotation overlay layer above canvas/text */
@@ -4543,20 +4846,10 @@ textarea.tone-field:focus { border-color: var(--tone-accent); }
 }
 @media (max-width: 960px) {
   .stage-grid { --stage-pad:12px; }
-  aside.sidebar { display: none; position: fixed; z-index: 55; box-shadow:var(--tone-shadow-popover); }
-  body.nav-open aside.sidebar, .topbar .mobile-nav { display: flex; }
-  body.nav-open .nav-backdrop { position:fixed; inset:0; background:var(--tone-scrim); z-index:54; }
   .topbar { padding-inline:8px; gap:6px; }
   .tb-group { gap:4px; }
 }
-@media (max-width: 620px) {
-  .topbar { flex-wrap:wrap; }
-  .topbar .tb-group { flex:1; justify-content:space-between; flex-wrap:wrap; }
-  .topbar .tone-seg-item { padding:5px; }
-  .topbar .zoom-select { padding:0 2px; }
-  .tb-divider { display:none; }
-  .kbd-hint { display:none; }
-}
+@@MOBILESTYLE@@
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation:none !important; transition:none !important; }
 }
@@ -4564,7 +4857,6 @@ textarea.tone-field:focus { border-color: var(--tone-accent); }
 </head>
 <body>
 <div class="shell">
-  <div class="nav-backdrop" onclick="document.body.classList.remove('nav-open')"></div>
   <aside class="sidebar">
     <div class="sb-brand">
       @@EMBLEM@@
@@ -4605,7 +4897,6 @@ textarea.tone-field:focus { border-color: var(--tone-accent); }
   <div class="main-col">
     <header class="topbar">
       <div class="tb-group">
-        <button class="tone-btn mobile-nav" data-size="icon" aria-label="切换视图与章节" onclick="document.body.classList.toggle('nav-open')">☰</button>
         <div class="tone-seg" role="group" aria-label="PDF 模式">
           <button class="tone-seg-item" id="mode-clean" data-active="true">纯净 PDF</button>
           <button class="tone-seg-item" id="mode-redline">红线 Diff</button>
@@ -4637,6 +4928,7 @@ textarea.tone-field:focus { border-color: var(--tone-accent); }
           <option value="1.35" selected>135%</option>
           <option value="1.55">155%</option>
           <option value="1.8">180%</option>
+          <option value="1.85" title="栏宽 (185%)">185%</option>
         </select>
         <button class="tone-btn" type="button" data-size="icon" onclick="stepZoom(0.15)" title="放大">+</button>
       </div>
@@ -4662,7 +4954,7 @@ textarea.tone-field:focus { border-color: var(--tone-accent); }
   </div>
 </div>
 
-<button id="sel-bubble" type="button" onmousedown="event.preventDefault()" onclick="openFromSelection()">+ 批注选中</button>
+<div id="sel-bubble"><button class="sel-action"><span>+</span>批注选中</button></div>
 
 <div id="modal-bg" class="modal-scrim" onclick="if(event.target===this) closeComposer()">
   <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title">
@@ -4718,6 +5010,7 @@ import * as pdfjsLib from '/assets/pdfjs/pdf.min.mjs';
 pdfjsLib.GlobalWorkerOptions.workerSrc = '/assets/pdfjs/pdf.worker.min.mjs';
 
 const $ = id => document.getElementById(id);
+@@MOBILECLIENT@@
 const scrollport = $('scrollport');
 const column = $('pdf-column');
 const zoom = $('zoom-select');
@@ -4791,18 +5084,20 @@ window.setTool = (mode) => {
 };
 
 function computeScale() {
-  if (ZOOM_MODE !== 'fit') return Number(ZOOM_MODE);
+  // A phone's column preset is 185% of its fitted page, independent of PDF point size.
+  if (!phone.matches && ZOOM_MODE !== 'fit') return Number(ZOOM_MODE);
   const style = getComputedStyle(column.parentNode);
   const reserved = ['--rail-width', '--stage-gap', '--stage-pad', '--stage-pad']
     .reduce((sum, prop) => sum + parseFloat(style.getPropertyValue(prop)), 0);
   const width = Math.max(...pages.map(p => p.getViewport({ scale: 1 }).width));
-  return Math.min(2, Math.max(240, scrollport.clientWidth - reserved - 1) / width);
+  const fit = Math.min(2, Math.max(240, scrollport.clientWidth - reserved - 1) / width);
+  return ZOOM_MODE === 'fit' ? fit : fit * Number(ZOOM_MODE);
 }
 
-window.setZoom = value => {
+window.setZoom = (value, anchor = null) => {
   zoom.querySelector('[data-custom]')?.remove();
   const n = Number(value);
-  ZOOM_MODE = (n >= 0.9 && n <= 1.8) ? String(n) : 'fit';
+  ZOOM_MODE = (n >= 0.9 && n <= 1.85) ? String(n) : 'fit';
   if (![...zoom.options].some(o => o.value === ZOOM_MODE)) {
     const option = new Option(Math.round(n * 100) + '%', ZOOM_MODE);
     option.dataset.custom = 'true';
@@ -4810,9 +5105,61 @@ window.setZoom = value => {
   }
   zoom.value = ZOOM_MODE;
   localStorage.setItem('prs_pdf_zoom', ZOOM_MODE);
-  if (pages.length) renderAllPages();
+  if (pages.length) renderAllPages(anchor);
 };
-window.stepZoom = delta => setZoom(Math.min(1.8, Math.max(0.9, +(CURRENT_SCALE + delta).toFixed(2))));
+window.stepZoom = delta => {
+  const scale = phone.matches ? (Number(ZOOM_MODE) || 1) : CURRENT_SCALE;
+  setZoom(Math.min(1.85, Math.max(0.9, +(scale + delta).toFixed(2))));
+};
+
+// Require two short taps on the same page. Scrolling, long-press selection,
+// multi-touch, annotation hits and cancelled pointers all break the sequence.
+let tapStart, lastTap;
+column.addEventListener('pointerdown', e => {
+  const stage = e.target.closest('.pdf-page-stage');
+  if (!touchUI() || !e.isPrimary || !stage || TOOL_MODE !== 'text' || e.shiftKey ||
+      e.button !== 0 || hitTest(e) || !getSelection().isCollapsed) {
+    tapStart = lastTap = null;
+    return;
+  }
+  tapStart = {id:e.pointerId, stage, x:e.clientX, y:e.clientY, time:e.timeStamp};
+});
+column.addEventListener('pointercancel', () => { tapStart = lastTap = null; });
+column.addEventListener('pointerup', e => {
+  const tap = tapStart;
+  tapStart = null;
+  if (!tap || e.pointerId !== tap.id || e.timeStamp - tap.time > 260 ||
+      Math.hypot(e.clientX-tap.x, e.clientY-tap.y) > 12 || !getSelection().isCollapsed) {
+    lastTap = null;
+    return;
+  }
+  if (lastTap?.stage !== tap.stage || tap.time - lastTap.time > 340 ||
+      Math.hypot(tap.x-lastTap.x, tap.y-lastTap.y) > 30) {
+    lastTap = tap;
+    return;
+  }
+  lastTap = null;
+  const anchor = {page:Number(tap.stage.dataset.page), ...stagePoint(tap.stage,e), clientY:e.clientY};
+  // Animate the old bitmap while PDF.js repaints at the new pixel density.
+  // The actual text and annotation layers stay at their final coordinates.
+  const canvas = tap.stage.querySelector('canvas');
+  let preview, before;
+  if (canvas && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    before = canvas.getBoundingClientRect();
+    preview = canvas.cloneNode();
+    preview.getContext('2d').drawImage(canvas, 0, 0);
+  }
+  setZoom(ZOOM_MODE === '1.85' ? 'fit' : '1.85', anchor);
+  if (preview) {
+    const after = column.children[anchor.page-1].lastElementChild.getBoundingClientRect();
+    Object.assign(preview.style, {position:'fixed', pointerEvents:'none', zIndex:5, transformOrigin:'0 0',
+      left:before.left+'px', top:before.top+'px', width:before.width+'px', height:before.height+'px'});
+    document.body.append(preview);
+    const transform = `translate(${after.left-before.left}px,${after.top-before.top}px) scale(${after.width/before.width})`;
+    const animation = preview.animate([{transform:'none'}, {transform}], {duration:180,easing:'ease-out'});
+    animation.onfinish = animation.oncancel = () => preview.remove();
+  }
+});
 
 async function loadAnnotations() {
   const response = await fetch('/api/pdf-annotations');
@@ -4934,6 +5281,7 @@ function selectionDraft() {
   const boxes = mergeClientRects(rects, stage.getBoundingClientRect());
   if (!boxes.length) return;
   PENDING_SEL = { kind: 'text', page, section: PAGE_SECTIONS[page] || '', quote, rects: boxes };
+  previewQuote(quote);
   const bubble = $('sel-bubble');
   bubble.style.display = 'inline-flex';
   const last = sel.focusNode === range.startContainer && sel.focusOffset === range.startOffset ? rects[0] : rects.at(-1);
@@ -4947,7 +5295,7 @@ document.addEventListener('pointerdown', e => {
   if (!e.target.closest('#sel-bubble')) hideSelBubble();
 });
 document.addEventListener('pointerup', e => {
-  if (!e.target.closest('#sel-bubble') && !PENDING_DRAFT) requestAnimationFrame(selectionDraft);
+  if (!touchUI() && !e.target.closest('#sel-bubble') && !PENDING_DRAFT) requestAnimationFrame(selectionDraft);
 });
 document.addEventListener('keyup', e => {
   if (e.shiftKey && e.key.startsWith('Arrow')) selectionDraft();
@@ -4960,6 +5308,8 @@ window.openFromSelection = () => {
   window.getSelection()?.removeAllRanges();
   openComposer(draft);
 };
+
+const previewQuote = selectionActions(selectionDraft, openFromSelection, hideSelBubble);
 
 window.openPageNote = page => openComposer({
   kind: 'page', page, section: PAGE_SECTIONS[page] || '', quote: '', rects: []
@@ -5000,8 +5350,9 @@ function attachBoxDrawer(stage, page) {
     stage.addEventListener('pointermove', e => {
       if (e.pointerId === event.pointerId) positionRect(preview, bounds(e));
     }, options);
-    stage.addEventListener('lostpointercapture', drawing, options);
-    stage.addEventListener('pointercancel', drawing, options);
+    const cancel = e => { if (e.pointerId === event.pointerId) drawing?.(); };
+    stage.addEventListener('lostpointercapture', cancel, options);
+    stage.addEventListener('pointercancel', cancel, options);
     stage.addEventListener('pointerup', e => {
       if (e.pointerId !== event.pointerId) return;
       drawing();
@@ -5145,7 +5496,6 @@ function focusMarginCard(id) {
 }
 
 window.jumpToPage = p => {
-  document.body.classList.remove('nav-open');
   const card = column.querySelector(`.pdf-page-card[data-page="${p}"]`);
   if (card) card.scrollIntoView({ block: 'start', inline: 'start' });
 };
@@ -5450,7 +5800,7 @@ function updateCurrentPage() {
 
 let scrollFrame;
 scrollport.addEventListener('scroll', () => {
-  hideSelBubble();
+  if (!touchUI()) hideSelBubble();
   if (!scrollFrame) scrollFrame = requestAnimationFrame(() => {
     scrollFrame = null;
     updateCurrentPage();
@@ -5534,7 +5884,7 @@ async function paintPage(stage) {
   }
 }
 
-function renderAllPages() {
+function renderAllPages(anchor = null) {
   const pos = readingPosition();
   const generation = ++viewGeneration;
   pageObserver?.disconnect();
@@ -5564,7 +5914,13 @@ function renderAllPages() {
   });
   column.replaceChildren(...cards);
   renderAllAnnotations();
-  if (pos) {
+  if (anchor) {
+    const stage = cards[anchor.page - 1].lastElementChild;
+    const rect = stage.getBoundingClientRect();
+    const port = scrollport.getBoundingClientRect();
+    scrollport.scrollLeft += rect.left + anchor.x * rect.width - port.left - scrollport.clientWidth / 2;
+    scrollport.scrollTop += rect.top + anchor.y * rect.height - anchor.clientY;
+  } else if (pos) {
     const rect = cards[Math.min(pos.page, pages.length) - 1].getBoundingClientRect();
     scrollport.scrollTop = pos.atTop ? 0 : scrollport.scrollTop + rect.top - scrollport.getBoundingClientRect().top
       + rect.height * pos.offset - scrollport.clientHeight / 2;
@@ -5795,7 +6151,6 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (PENDING_DRAFT) return closeComposer();
     drawing?.();
-    document.body.classList.remove('nav-open');
     toggleDrawer(false);
     hideSelBubble();
   }
@@ -5818,6 +6173,7 @@ new ResizeObserver(resizeView).observe(scrollport);
 window.addEventListener('resize', resizeView);
 document.fonts.ready.then(layoutMarginCards);
 
+mobileControls(true);
 setZoom(ZOOM_MODE);
 try {
   await Promise.all([loadAnnotations(), initVersions()]);
