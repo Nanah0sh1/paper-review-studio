@@ -83,13 +83,13 @@ paper-review-studio/
 
 ```bash
 # 全局安装（Antigravity / Claude Code / Codex）
-git clone https://github.com/Chengxin-Xu/paper-review-studio.git ~/.agents/skills/paper-review-studio
+git clone https://github.com/Nanah0sh1/paper-review-studio.git ~/.agents/skills/paper-review-studio
 
 # 或 Antigravity 全局配置目录
-git clone https://github.com/Chengxin-Xu/paper-review-studio.git ~/.gemini/config/skills/paper-review-studio
+git clone https://github.com/Nanah0sh1/paper-review-studio.git ~/.gemini/config/skills/paper-review-studio
 
 # 或项目本地安装
-git clone https://github.com/Chengxin-Xu/paper-review-studio.git .agents/skills/paper-review-studio
+git clone https://github.com/Nanah0sh1/paper-review-studio.git .agents/skills/paper-review-studio
 ```
 
 ---

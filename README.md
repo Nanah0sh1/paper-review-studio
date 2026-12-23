@@ -80,13 +80,13 @@ Clone into your global or project skills directory:
 
 ```bash
 # Global (Antigravity / Claude Code / Codex)
-git clone https://github.com/Chengxin-Xu/paper-review-studio.git ~/.agents/skills/paper-review-studio
+git clone https://github.com/Nanah0sh1/paper-review-studio.git ~/.agents/skills/paper-review-studio
 
 # Or Antigravity global config directory
-git clone https://github.com/Chengxin-Xu/paper-review-studio.git ~/.gemini/config/skills/paper-review-studio
+git clone https://github.com/Nanah0sh1/paper-review-studio.git ~/.gemini/config/skills/paper-review-studio
 
 # Or project-local
-git clone https://github.com/Chengxin-Xu/paper-review-studio.git .agents/skills/paper-review-studio
+git clone https://github.com/Nanah0sh1/paper-review-studio.git .agents/skills/paper-review-studio
 ```
 
 ---
