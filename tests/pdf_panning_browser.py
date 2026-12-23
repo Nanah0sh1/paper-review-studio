@@ -61,7 +61,7 @@ def check_mobile(page):
     stage.evaluate("el => window.scrollTo(0, el.getBoundingClientRect().top + scrollY - 120)")
     page.wait_for_selector('.pdf-page-stage[data-page="7"][data-rendered]')
     page.wait_for_selector('.page-chip.active[data-page="7"]', state="attached")
-    assert page.locator("#cur-page-lbl").text_content() == "P7"
+    assert page.locator(".page-chip.active").get_attribute("data-page") == "7"
 
     page.locator(".mobile-more").tap()
     page.locator("#zoom-select").select_option("1.85")
@@ -95,7 +95,7 @@ def check_mobile(page):
     }""")
     for width, scrolled in [(940, "scrollport.scrollTop"), (390, "window.scrollY")]:
         page.set_viewport_size(dict(width=width, height=844))
-        page.wait_for_function(f"{scrolled} > 0 && document.querySelector('#cur-page-lbl').textContent === 'P7'")
+        page.wait_for_function(f"{scrolled} > 0 && document.querySelector('.page-chip.active')?.dataset.page === '7'")
         page.wait_for_selector('.pdf-page-stage[data-page="7"][data-rendered]')
 
 
@@ -141,7 +141,8 @@ def check_desktop(page):
     page.keyboard.up("Space")
     page.mouse.up()
     assert not page.locator(".pulse").count()
-    for mode in ("dark", "light"):
+    initial = page.locator("html").get_attribute("data-tone-mode")
+    for mode in ("dark" if initial == "light" else "light", initial):
         page.locator("#theme-btn").click()
         assert page.locator("html").get_attribute("data-tone-mode") == mode
         assert page.evaluate("""document.querySelector('.margin-card').offsetWidth > 0 &&
@@ -155,26 +156,32 @@ def main():
     args = parser.parse_args()
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel="chrome")
-        with fixture(browser, args.port) as url:
-            for width, height in [(390, 844), (1440, 900), (1600, 1000)]:
-                errors = []
-                mobile = width == 390
-                page = browser.new_page(viewport=dict(width=width, height=height), is_mobile=mobile,
-                                        has_touch=mobile, color_scheme="light")
-                page.on("pageerror", lambda error: errors.append(str(error)))
-                page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
-                page.set_default_timeout(8000)
-                page.goto(url)
-                page.wait_for_selector('.pdf-page-stage[data-page="1"][data-rendered]')
-                if mobile:
-                    check_mobile(page)
-                else:
-                    check_desktop(page)
-                assert not page.locator(".page-error").count()
-                page.close()
-                assert not errors, errors
-                print(f"Passed at {width}×{height}")
+        for scheme in ("light", "dark"):
+            with fixture(browser, args.port) as url:
+                check_sizes(browser, url, scheme)
         browser.close()
+
+
+def check_sizes(browser, url, scheme):
+    for width, height in [(390, 844), (1440, 900), (1600, 1000)]:
+        errors = []
+        mobile = width == 390
+        page = browser.new_page(locale="en-US", viewport=dict(width=width, height=height), is_mobile=mobile,
+                                has_touch=mobile, color_scheme=scheme, device_scale_factor=2)
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+        page.set_default_timeout(8000)
+        page.goto(url)
+        page.wait_for_selector('.pdf-page-stage[data-page="1"][data-rendered]')
+        assert page.locator("html").get_attribute("data-tone-mode") == scheme
+        if mobile:
+            check_mobile(page)
+        else:
+            check_desktop(page)
+        assert not page.locator(".page-error").count()
+        page.close()
+        assert not errors, errors
+        print(f"Passed at {width}×{height} DPR 2 {scheme}", flush=True)
 
 
 if __name__ == "__main__":

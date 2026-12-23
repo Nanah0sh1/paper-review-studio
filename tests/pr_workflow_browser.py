@@ -158,8 +158,8 @@ def verify(page, url, draft, mobile, scheme):
     loc("#body").fill("Check the equation")
     action("save")
     expect(loc(".thread")).to_contain_text("Check the equation")
-    for expected in ("解决 Resolve", "重新打开 Reopen", "解决 Resolve"):
-        expect(loc('[data-do="resolve"]')).to_have_text(expected)
+    for expected in ("resolve", "reopen", "resolve"):
+        expect(loc(f'[data-do="resolve"] [data-i18n="pr.{expected}"]')).to_be_visible()
         action("resolve")
     expect(loc(".thread")).to_have_class(re.compile("resolved"))
     action("source")
@@ -173,7 +173,7 @@ def verify(page, url, draft, mobile, scheme):
     with page.expect_response(lambda r: r.url.endswith("/comments")) as stale:
         action("save")
     assert stale.value.status == 412
-    expect(loc(".composer")).to_contain_text("草稿已保留")
+    expect(loc('.composer [data-i18n="pr.staleNotes"]')).to_be_visible()
     expect(loc("#body")).to_have_value("Please clarify")
     expect(loc("#file-0 .thread")).to_contain_text("Parallel comment")
     action("save")
@@ -185,11 +185,12 @@ def verify(page, url, draft, mobile, scheme):
     action("changes")
     loc("#note").fill("Revise this section")
     action("send")
+    expect(loc("[data-do=copy]")).to_be_enabled()
     value = loc("#feedback").input_value()
     assert all(s in value for s in ("Please clarify", "Revise this section", "submit_pr.py --pr pr-001"))
     assert "Check the equation" not in value
     action("copy")
-    expect(loc("[data-do=copy]")).to_have_text("已复制")
+    expect(loc("[data-do=copy]")).to_have_attribute("data-i18n", "pr.copied")
     assert page.evaluate("navigator.clipboard.readText()") == value
     action("dismiss")
     expect(loc(".changes_requested")).to_be_visible()
@@ -204,9 +205,9 @@ def verify(page, url, draft, mobile, scheme):
             print(loc("#review").inner_text(), flush=True)
             raise
         assert loc("#sheets canvas").first.evaluate("c=>c.width >= c.clientWidth*1.95")
-        expect(loc("#telemetry")).to_contain_text("原稿 2 页" if mode == "redline" else "2p → 2p (Δ0)")
+        expect(loc("#telemetry")).to_contain_text("Original 2 pages" if mode == "redline" else "2p → 2p (Δ0)")
         if mode == "preview":
-            expect(loc("#telemetry .bad")).to_contain_text("上限 1p")
+            expect(loc("#telemetry .bad")).to_contain_text("Limit 1p")
             expect(loc("#telemetry")).to_contain_text("Undefined refs/cites")
             loc("#build-result summary").click()
             expect(loc("#build-result pre")).to_contain_text("Output written on")
@@ -257,7 +258,7 @@ def verify(page, url, draft, mobile, scheme):
         action("confirm")
     assert conflict.value.status == 409
     expect(loc("#alert")).to_contain_text("other.md")
-    expect(loc("#file-1 .bad").first).to_contain_text("存在冲突")
+    expect(loc('#file-1 .bad [data-i18n="pr.conflict"]')).to_be_visible()
     expect(loc("#file-1 input")).not_to_be_checked()
     expect(loc("#file-0 input")).to_be_checked()
     loc("#file-1 input").check()
@@ -266,11 +267,11 @@ def verify(page, url, draft, mobile, scheme):
     action("dismiss")
     loc("#file-1 input").uncheck()
     action("merge")
-    expect(loc("dialog")).to_contain_text("已选 1 / 2")
+    expect(loc('dialog [data-i18n="pr.selected"]')).to_contain_text("1 / 2")
     loc("#new-version").check()
     loc("#label").fill("Selected changes")
     action("confirm")
-    expect(loc("#decision")).to_contain_text("已跳过 · other.md", timeout=30000)
+    expect(loc("#decision")).to_contain_text("Skipped · other.md", timeout=30000)
     assert (draft / "other.md").read_text() == "External"
     assert (draft / "new.md").read_text() == "Added"
     assert (draft.parent / "en_versions/en-v2/main.pdf").exists()
@@ -287,7 +288,7 @@ def verify(page, url, draft, mobile, scheme):
     with page.expect_response(lambda r: r.url.endswith("/merge")) as response:
         action("confirm")
     assert response.value.status == 422
-    expect(loc("#alert")).to_contain_text("已自动回滚")
+    expect(loc('#alert [data-i18n="pr.rollback"]')).to_be_visible()
     loc("#alert summary").click()
     expect(loc("#alert pre")).to_contain_text("Undefined control sequence")
     bounds(page, mobile)
@@ -313,7 +314,7 @@ def main():
                         check_scripts(url)
                     errors = []
                     mobile = width == 390
-                    page = browser.new_page(viewport=dict(width=width, height=height), is_mobile=mobile,
+                    page = browser.new_page(locale="en-US", viewport=dict(width=width, height=height), is_mobile=mobile,
                                             has_touch=mobile, color_scheme=scheme, device_scale_factor=2,
                                             permissions=["clipboard-read", "clipboard-write"])
                     page.on("pageerror", lambda err: errors.append(str(err)))

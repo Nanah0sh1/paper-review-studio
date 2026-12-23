@@ -191,7 +191,7 @@ def list_en_versions(workspace, paper_dir, main_tex="main.tex", pdf_path=None):
     """Only the returned list includes live. The manifest contains snapshots only."""
     paper = get_en_version_dir(workspace, paper_dir, "live", main_tex)
     files, pdf = _revision(paper, main_tex, pdf_path)
-    live = dict(id="live", label="live · 当前 LaTeX 稿", created_at=None,
+    live = dict(id="live", label="live", created_at=None,
                 pages=_pages(pdf), files_sha256=_hashes(files))
     return [*_manifest(Path(workspace) / "en_versions"), live]
 
@@ -220,6 +220,9 @@ def snapshot_en_version(workspace, paper_dir, label=None, main_tex="main.tex", p
             entry = dict(id=ver_id, label=label or f"{ver_id} · {default}",
                          created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                          pages=_pages(staged / "main.pdf"), files_sha256=_hashes(files))
+            # Only generated labels can be localized. Historical and explicit labels are opaque.
+            if not label:
+                entry["default_label"] = "initial" if number == 1 else "snapshot"
             staged.rename(root / ver_id)
             try:
                 _write_json(root / "manifest.json", {"versions": [*entries, entry]})

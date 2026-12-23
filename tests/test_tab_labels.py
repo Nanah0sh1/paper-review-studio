@@ -48,4 +48,4 @@ class TabLabelTests(unittest.TestCase):
                             title = re.search(r"<title>(.*?)</title>", page).group(1)
                             self.assertEqual(title.split(" · ")[:2], ["Example", labels[route]])
                             if route == "/pdf":
-                                self.assertIn("Workshop 正文上限 8 页", page)
+                                self.assertIn("Workshop body limit: 8 pages", page)

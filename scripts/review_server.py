@@ -19,10 +19,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 if __package__:
-    from . import latex_diff, pr_engine
+    from . import latex_diff, pr_engine, ui_i18n
 else:
     import latex_diff
     import pr_engine
+    import ui_i18n
 
 
 PAPER_DIR = PDF_PATH = None
@@ -698,7 +699,7 @@ EDIT_ROUTES = {"/api/md/edit": "chapter", "/api/en/edit": "section"}
 _FILE_LOCKS = {}
 _LOCK_GUARD = threading.Lock()
 _FAILED_SPANS = {}
-CONFLICT = "文件已被外部修改，已保留你的草稿，请刷新后再应用或覆盖"
+CONFLICT = "The file changed on disk. Your draft was retained. Review the latest source before saving."
 
 
 def source_lock(path):
@@ -984,6 +985,8 @@ def snapshot_markdown(label=None):
         version = next_md_version(p.name for p in root.iterdir())
         title = label or f"{version} · Markdown Snapshot"
         cfg.setdefault("version_labels", {})[version] = title
+        if not label:
+            cfg.setdefault("default_version_labels", []).append(version)
         with tempfile.TemporaryDirectory(dir=root, prefix=".snapshot-") as scratch:
             staged = Path(scratch) / version
             for uid, (name, path) in files.items():
@@ -1240,7 +1243,7 @@ def studio_switch(active, labels=None):
         badge = f'<small class="pr-count">{count or ""}</small>' if key == "prs" else ""
         tabs.append(f'<a class="tone-seg-item tone-pressable" href="{path}"{current}>'
                     f'<span>{labels[key]}</span>{badge}</a>')
-    return '<nav class="tone-seg studio-switch" aria-label="视图切换">' + "".join(tabs) + "</nav>"
+    return '<nav class="tone-seg studio-switch" data-i18n-aria-label="views">' + "".join(tabs) + "</nav>"
 
 
 SWITCH_STYLE = """
@@ -1281,22 +1284,22 @@ setInterval(refreshActiveCount, 20000);
 
 SNAPSHOT_CLIENT = r"""
 async function saveSnapshot(button) {
-  const label = prompt('将最新 LaTeX 稿 (live) 保存为快照。可选填版本说明。', '');
+  const label = prompt(UI.t('snapshotPrompt'), '');
   if (label === null) return;
   button.disabled = true;
-  button.textContent = '保存中…';
+  UI.set(button,'saving');
   try {
     const response = await fetch('/api/en/snapshot', {
       method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({label:label.trim()})
     });
     const result = await response.json();
-    if (!response.ok || !result.ok) throw new Error(result.error || '快照保存失败');
+    if (!response.ok || !result.ok) throw new Error(result.error || '');
     return result.version;
   } catch (err) {
-    showToast(err.message);
+    showToast(UI.text('snapshotFailed', {detail:err.message ? ' · ' + err.message : ''}));
   } finally {
     button.disabled = false;
-    button.textContent = '保存快照';
+    UI.set(button,'snapshot');
   }
 }
 """
@@ -1306,6 +1309,9 @@ async function saveSnapshot(button) {
 MOBILE_STYLE = """
 .topbar .mobile-nav, .topbar .mobile-more, .nav-close, .nav-backdrop,
 #sel-bubble .sel-preview, #sel-bubble .sel-dismiss { display:none; }
+.modal-hdr .lang-toggle { margin-left:auto; margin-right:6px; }
+.modal-hdr h3 { overflow-wrap:anywhere; min-width:0; }
+.drawer-hdr { flex-wrap:wrap; }
 #sel-bubble button { border:0; background:none; color:inherit; padding:0; cursor:pointer; font:inherit; }
 #sel-bubble .sel-action { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
 @media (max-width:960px) {
@@ -1337,7 +1343,7 @@ MOBILE_STYLE = """
   #sel-bubble .sel-action { border-radius:20px; background:var(--tone-primary);
     color:var(--tone-ink-on-primary); min-height:38px; padding-inline:14px; }
   #sel-bubble .sel-dismiss { display:block; width:36px; height:36px; flex:none; }
-  #sel-bubble :is(svg,.sel-action span) { display:none; }
+  #sel-bubble :is(svg,.sel-action span:not([data-i18n])) { display:none; }
   #sel-bubble .sel-action::before { content:"+"; }
   .pdf-page-stage { touch-action:manipulation; }
 }
@@ -1388,6 +1394,8 @@ MOBILE_STYLE = """
   #mobile-tools .tone-seg-item { flex:1; font-size:14px; padding:0 5px; height:38px; border-radius:20px; }
   #mobile-tools .tone-btn, #mobile-tools select { height:40px; border-radius:11px;
     font-size:14px; padding-inline:9px; white-space:nowrap; text-decoration:none; }
+  #mobile-tools .tools-row .lang-toggle { flex:0 0 62px; }
+  #mobile-tools .tools-row:has(.lang-toggle) { justify-content:flex-end; }
   #mobile-tools .tone-btn[data-size=icon] { flex:none; width:40px; }
   #mobile-tools .tone-switch-wrap { justify-content:center; }
   #mobile-tools .tone-switch { width:44px; padding:4px; min-height:26px; }
@@ -1442,7 +1450,6 @@ MOBILE_STYLE = """
   .content-well .md-table-tools { height:36px; }
   .content-well :is(pre,.katex-display) { max-width:100%; overflow-x:auto; }
   .edit-panel, dialog.edit-panel { padding-inline:10px; min-width:0; }
-  .edit-row .edit-panel { position:sticky; left:0; width:calc(100vw - 62px); }
   #scrollport .stage-grid { --stage-pad:8px; padding-block:10px 60px; }
   .pdf-page-hdr { position:sticky; left:8px; width:min(100%,100vw - 18px); }
   .pdf-annot-badge { min-height:0; min-width:0; }
@@ -1497,7 +1504,7 @@ function selectionActions(read, commit, dismiss) {
   preview.className = 'sel-preview';
   const close = document.createElement('button');
   close.className = 'sel-dismiss';
-  close.setAttribute('aria-label','取消选中');
+  UI.attr(close,'aria-label','clearSelection');
   close.textContent = '✕';
   bar.prepend(preview);
   bar.append(close);
@@ -1528,10 +1535,17 @@ function mobileControls(pdf, linkRedline = false) {
   const side = document.querySelector('aside.sidebar');
   const tablet = matchMedia('(max-width:960px)');
   side.id = 'studio-nav';
-  bar.insertAdjacentHTML('afterbegin', '<button class="tone-btn mobile-nav" data-variant="ghost" data-size="icon" aria-label="切换视图与章节" aria-controls="studio-nav" aria-expanded="false">☰</button>');
-  bar.insertAdjacentHTML('beforeend', '<button class="tone-btn mobile-more" data-variant="ghost" data-size="icon" aria-label="更多控制" aria-controls="mobile-tools" aria-expanded="false">⋯</button>');
+  bar.insertAdjacentHTML('afterbegin', '<button class="tone-btn mobile-nav" data-variant="ghost" data-size="icon" ' + UI.attrs("aria-label","nav") + ' aria-controls="studio-nav" aria-expanded="false">☰</button>');
+  bar.insertAdjacentHTML('beforeend', '<button class="tone-btn mobile-more" data-variant="ghost" data-size="icon" ' + UI.attrs("aria-label","more") + ' aria-controls="mobile-tools" aria-expanded="false">⋯</button>');
   side.querySelector('.sb-brand').insertAdjacentHTML('beforeend',
-    '<button class="tone-btn nav-close" data-size="icon" data-variant="ghost" aria-label="关闭导航">✕</button>');
+    '<button class="tone-btn nav-close" data-size="icon" data-variant="ghost" ' + UI.attrs("aria-label","navClose") + '>✕</button>');
+  const theme = $(pdf ? 'theme-btn' : 'mode-toggle');
+  const language = $('lang-toggle');
+  bar.querySelector(':scope > .tb-group:last-of-type').append(language, theme);
+  // These overlays make the main toolbar inert.
+  for (const header of document.querySelectorAll('.modal-hdr, .drawer-hdr')) {
+    header.lastElementChild.before(UI.button());
+  }
   const nav = bar.querySelector('.mobile-nav'), more = bar.querySelector('.mobile-more');
   const back = document.createElement('div');
   back.className = 'nav-backdrop';
@@ -1555,8 +1569,8 @@ function mobileControls(pdf, linkRedline = false) {
   const sheet = document.createElement('dialog');
   sheet.id = 'mobile-tools';
   sheet.setAttribute('aria-labelledby','tools-title');
-  sheet.innerHTML = '<div class="tools-head"><strong id="tools-title">更多控制</strong>' +
-    '<button class="tone-btn" data-variant="ghost" data-size="icon" aria-label="关闭更多控制">✕</button></div>';
+  sheet.innerHTML = '<div class="tools-head"><strong id="tools-title" data-i18n="more">' + UI.t("more") + '</strong>' +
+    '<button class="tone-btn" data-variant="ghost" data-size="icon" ' + UI.attrs("aria-label","moreClose") + '>✕</button></div>';
   document.body.append(sheet);
   more.onclick = () => {
     sheet.showModal();
@@ -1588,9 +1602,8 @@ function mobileControls(pdf, linkRedline = false) {
   }
   function adapt() {
     if (pdf) {
-      $('mode-clean').textContent = phone.matches ? '纯净' : '纯净 PDF';
-      $('mode-redline').textContent = phone.matches ? '红线' : '红线 Diff';
-      $('zoom-select').querySelector('[value="1.85"]').textContent = phone.matches ? '栏宽 (185%)' : '185%';
+      UI.set($('mode-clean'), phone.matches ? 'clean' : 'pdf.modeClean');
+      UI.set($('mode-redline'), phone.matches ? 'redline' : 'pdf.modeRedline');
     }
     if (!phone.matches) {
       sheet.close();
@@ -1603,6 +1616,7 @@ function mobileControls(pdf, linkRedline = false) {
       return;
     }
     if (slots.size) return;
+    group(language, theme);
     if (pdf) {
       group($('clean-controls'), $('redline-controls'));
       group($('tool-text').parentElement);
@@ -1615,7 +1629,7 @@ function mobileControls(pdf, linkRedline = false) {
       const actions = group($('md-snapshot'), $('en-snapshot')?.parentElement);
       if (linkRedline) {
         actions.insertAdjacentHTML('beforeend',
-          '<a class="tone-btn" data-variant="secondary" href="/pdf?mode=redline">查看红线 PDF</a>');
+          '<a class="tone-btn" data-variant="secondary" href="/pdf?mode=redline">' + UI.html("redlineLink") + '</a>');
         if (!actions.isConnected) sheet.append(actions);
       }
     }
@@ -1742,19 +1756,27 @@ aside.margin-rail { transition:none; }
 .modal-panel { max-height:94dvh; overflow:auto; }
 #toast.md-error svg { display:none; }
 #toast.md-error { color:var(--tone-danger-ink); }
-@media (max-width:1140px) {
+@media (max-width:1520px) {
   .topbar { gap:6px; padding-inline:10px; }
   .topbar .tb-group { gap:4px; }
   .topbar .tone-seg-item, .topbar .tone-btn { font-size:12px; padding-inline:6px; }
   .topbar .tone-switch-wrap { margin-inline:1px; font-size:12px; }
   .topbar kbd { display:none; }
+}
+@media (max-width:1140px) {
   aside.sidebar { width:220px; }
   .stage-grid { padding:14px 12px 60px; }
   .chap { padding:16px; }
 }
 @media (max-width:720px) {
   .view-sbs { overflow-x:auto; }
-  table.sbs { min-width:680px; }
+  .content-well table.sbs > tbody > tr > td:not([colspan]) { padding:8px 6px; font-size:16px; }
+  .content-well .sbs-row:not(.role-table,.role-table-full) .sbs-cell:has(.note-trigger) {
+    padding:0 0 38px; }
+  .content-well .sbs-row:not(.role-table,.role-table-full) .sbs-cell :is(.edit-trigger,.note-trigger,.has-annot-dot) {
+    top:auto !important; bottom:0; }
+  .content-well .sbs-cell .edit-trigger { right:38px; }
+  .content-well .sbs-cell .has-annot-dot { right:78px; }
 }
 """
 
@@ -1811,8 +1833,47 @@ dialog.edit-panel textarea { min-height:42vh; max-height:59vh; }
 .edit-panel pre { padding:10px; background:var(--tone-bg-subtle); white-space:pre-wrap; max-height:22vh;
   overflow:auto; font:12px/1.6 var(--tone-font-mono); }
 .edit-panel button:disabled { cursor:wait; opacity:.6; }
-.editing-source { outline:1px solid var(--tone-border-control); outline-offset:1px; }
-.edit-row > td[colspan] { padding:0 !important; }
+.is-editing-inplace > :is(.para-body,.sbs-text,.prose:last-child,.edit-trigger,.note-trigger,.has-annot-dot) {
+  display:none !important; }
+.block:has(.edit-inplace) .edit-trigger { visibility:hidden; }
+.is-editing-inplace > .edit-inplace {
+  background:none; border:0; box-shadow:none; padding:0; margin:0; width:100%; }
+.edit-inplace :is(.edit-head,.edit-mirror,.edit-keys) { display:none; }
+.edit-inplace .edit-body { background:none; margin:0; border:0; border-radius:3px; }
+.edit-inplace .edit-body:focus-within { box-shadow:0 0 0 2px color-mix(in srgb,var(--tone-accent) 22%,transparent); }
+.is-editing-inplace .edit-inplace textarea {
+  display:block; padding:0; min-height:0; max-height:none; overflow:hidden; border-radius:0;
+  color:var(--tone-ink); overflow-wrap:anywhere; }
+.edit-inplace .edit-foot { margin-top:7px; gap:4px; justify-content:flex-end; }
+.edit-inplace .edit-file { margin-right:auto; background:var(--tone-bg-subtle);
+  padding:1px 6px; border-radius:6px; font:11px/1.7 var(--tone-font-mono); }
+.edit-inplace .edit-foot button { padding:4px 7px; height:auto; min-height:28px; font-size:12px;
+  white-space:normal; max-width:100%; line-height:1.4; border-radius:7px; }
+.edit-inplace kbd { font:inherit; color:inherit; padding:0; border:none; background:none;
+  opacity:.75; margin-left:3px; }
+.edit-inplace .edit-hint { font-size:12px; margin:5px 0 0; }
+.edit-inplace .edit-foot .edit-note { flex:1 1 86px; min-width:0; width:86px;
+  margin:0; padding:3px 6px; min-height:28px; font-size:12px; background:transparent; }
+.tex-mode { display:inline-flex; gap:2px; padding:2px; border-radius:8px; background:var(--tone-bg-subtle); }
+.edit-inplace .tex-mode button { font:500 12px/1.4 var(--tone-font-sans); border:0; min-height:24px;
+  background:transparent; color:var(--tone-ink-muted); padding:3px 7px; cursor:pointer; }
+.edit-inplace .tex-mode button[aria-pressed=true] { background:var(--tone-bg-surface); color:var(--tone-ink);
+  box-shadow:0 1px 3px #0002; }
+.source-mode { padding:2px 6px; font:12px/1.5 var(--tone-font-sans); color:var(--tone-ink-muted);
+  background:var(--tone-bg-subtle); border-radius:6px; }
+.tex-visual { white-space:pre-wrap; overflow-wrap:anywhere; min-height:1lh; outline:none; cursor:text; }
+.tex-bold { font-weight:700; }
+.tex-italic { font-style:italic; }
+.tex-mono { font-family:var(--tone-font-mono); }
+.tex-chip { display:inline-block; max-width:100%; margin-inline:.13em; padding:0 .34em; border-radius:5px;
+  vertical-align:middle; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; cursor:pointer;
+  font:500 .83em/1.55 var(--tone-font-sans); background:color-mix(in srgb,var(--tone-accent) 9%,transparent);
+  color:var(--tone-ink); box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--tone-accent) 12%,transparent); }
+.tex-chip:hover { box-shadow:inset 0 0 0 1px var(--tone-accent); }
+.tex-chip:is(.tex-cite,.tex-ref) { color:var(--blue,var(--tone-accent)); }
+.tex-chip:is(.tex-label,.tex-comment) { font-size:.75em; color:var(--tone-ink-muted); }
+.tex-chip.tex-math { font-size:.93em; }
+.tex-chip.tex-math .katex { font-size:1.05em; }
 #toast.show:has(a) { pointer-events:auto; }
 #toast a { color:var(--tone-ink); margin-left:10px; text-decoration:underline; }
 @media(max-width:720px) {
@@ -1823,6 +1884,13 @@ dialog.edit-panel textarea { min-height:42vh; max-height:59vh; }
   .edit-mirror div:before { left:-40px; width:31px; }
   .edit-foot { justify-content:flex-end; gap:6px; }
   .edit-foot button { padding-inline:9px; font-size:13px; }
+  .edit-inplace .edit-foot :is(button,.edit-note) { min-height:44px; }
+  .edit-inplace .edit-foot button { flex:auto; }
+  .edit-inplace .edit-foot .edit-note { min-height:44px; font-size:16px; flex-basis:104px; }
+  .edit-inplace .tex-mode button { min-height:44px; }
+  .tex-visual { font-size:16px !important; }
+  .edit-inplace .edit-foot kbd { display:none; }
+  .content-well .sbs-row .sbs-cell.is-editing-inplace:has(.edit-trigger) { padding-bottom:0; }
 }
 """
 
@@ -1840,10 +1908,10 @@ EDIT_TEMPLATE = """
   <details hidden><summary></summary><pre></pre></details>
   <div class="edit-foot">
     <span class="edit-keys"></span>
-    <button type="button" class="tone-btn" data-variant="ghost" id="edit-cancel">取消</button>
-    <button type="button" class="tone-btn" data-variant="secondary" id="edit-merge" hidden>载入最新文件并保留草稿</button>
-    <button type="button" class="tone-btn" data-variant="primary" id="edit-save">保存</button>
-    <button type="button" class="tone-btn" data-variant="primary" id="edit-build" hidden>保存并重编 PDF</button>
+    <button type="button" class="tone-btn" data-variant="ghost" id="edit-cancel"></button>
+    <button type="button" class="tone-btn" data-variant="secondary" id="edit-merge" hidden></button>
+    <button type="button" class="tone-btn" data-variant="primary" id="edit-save"></button>
+    <button type="button" class="tone-btn" data-variant="primary" id="edit-build" hidden></button>
   </div>
 </template>
 """
@@ -1865,26 +1933,438 @@ self.onmessage = async ({data: {isLatex, revision, payload}}) => {
 """
 
 
-EDIT_LINES = r"""
-function numberEditorLines(panel, input, start, onChange) {
+# The model is independent of the browser. An unsupported construct fails closed.
+TEX_MODEL = r"""
+const texModel = (() => {
+  const formats = new Map([['para','bold'],['paragraph','bold'],['textbf','bold'],
+    ['emph','italic'],['textit','italic'],['texttt','mono']]);
+  const reference = /^(?:ref|eqref|autoref|cref|Cref|pageref)$/;
+  const escaped = /\\([%&_#$])/g;
+  const display = raw => raw.replace(escaped,'$1');
+  const encode = text => text.replace(/[\\%&_#${}^~]/g, ch =>
+    ({'\\':'\\textbackslash{}','^':'\\textasciicircum{}','~':'\\textasciitilde{}'})[ch] || '\\'+ch);
+
+  // A single cursor walks balanced arguments, including nested groups inside chips.
+  // Never derive source from rendered math, citation labels or preview HTML.
+  function parse(raw) {
+    let pos = 0;
+    const command = /\\([a-zA-Z@]+|[^\r\n])/uy;
+    const argument = /[ \t]*([\[{])/y;
+    const fail = () => { throw new SyntaxError('Unsupported TeX prose'); };
+    function scan(stop, depth, math) {
+      if (depth > 64) fail();
+      const tokens = [];
+      let start = pos;
+      function flush() {
+        if (pos > start) {
+          const source = raw.slice(start,pos);
+          tokens.push({kind:'text',raw:source,value:display(source)});
+        }
+      }
+      while (pos < raw.length) {
+        const c = raw[pos];
+        if (raw.startsWith('$$',pos)) fail();
+        if (stop && raw.startsWith(stop,pos)) {
+          flush();
+          pos += stop.length;
+          return tokens;
+        }
+        if (c === '}' || c === '&') fail();
+        if (c === '\\' && /[%&_#$]/.test(raw[pos+1])) { pos+=2; continue; }
+        const tie = c === '~' && /^~\\(?:cite[a-zA-Z]*|ref|eqref|autoref|cref|Cref|pageref)\b/.test(raw.slice(pos));
+        if (!tie && !'\\$%{'.includes(c) && !(c === '[' && stop === ']')) { pos++; continue; }
+        flush();
+        const from = pos;
+        let kind = 'macro', label, children, open;
+        if (c === '%') {
+          // Include the line ending so edits after the chip cannot become a comment.
+          pos += /^[^\r\n]*(?:\r\n?|\n)?/.exec(raw.slice(pos))[0].length;
+          kind = 'comment';
+        } else if (c === '$' || raw.startsWith('\\(',pos)) {
+          if (math) fail();
+          const end = c === '$' ? '$' : '\\)';
+          pos += end.length;
+          const inner = pos;
+          scan(end,depth+1,true);
+          label = raw.slice(inner,pos-end.length);
+          kind = 'math';
+        } else if (c === '{' || c === '[') {
+          pos++;
+          scan(c === '{' ? '}' : ']',depth+1,math);
+        } else {
+          if (tie) pos++;
+          command.lastIndex = pos;
+          const match = command.exec(raw);
+          if (!match) fail();
+          const name = match[1];
+          pos = command.lastIndex;
+          if (['begin','end','verb','Verb','verbdef','lstinline','mintinline','(',')','[',']'].includes(name)) fail();
+          const star = raw[pos] === '*';
+          if (star) pos++;
+          const args = [];
+          while (true) {
+            argument.lastIndex = pos;
+            const arg = argument.exec(raw);
+            if (!arg) break;
+            const brace = arg[1] === '{';
+            pos = argument.lastIndex;
+            const inner = pos;
+            const parts = scan(brace ? '}' : ']',depth+1,math);
+            args.push({brace,inner,parts,text:raw.slice(inner,pos-1)});
+          }
+          const first = args.find(a=>a.brace);
+          if (formats.has(name) && !star && args.length===1 && first) {
+            kind = formats.get(name);
+            open = raw.slice(from,first.inner);
+            children = first.parts;
+          } else if (first && (/^cite/.test(name) || reference.test(name) || name === 'label')) {
+            kind = name === 'label' ? 'label' : reference.test(name) ? 'ref' : 'cite';
+            label = first.text;
+          }
+        }
+        tokens.push({kind,raw:raw.slice(from,pos),label,open,children});
+        start = pos;
+      }
+      if (stop) fail();
+      flush();
+      return tokens;
+    }
+    try {
+      const tokens = scan('',0,false);
+      return serialize(tokens) === raw ? tokens : null;
+    } catch (err) {
+      if (err instanceof SyntaxError) return null;
+      throw err;
+    }
+  }
+
+  function serialize(tokens, selection) {
+    let result = '';
+    function write(items) {
+      let previous;
+      for (const token of items) {
+        // Typing next to a bare control word must not extend its name.
+        if (previous?.kind === 'macro' && /^\\[a-zA-Z@]+$/.test(previous.raw) &&
+            token.kind === 'text' && /^[a-zA-Z@]/.test(token.value)) result += '{}';
+        if (previous?.kind === 'comment' && !/[\r\n]$/.test(previous.raw)) result += '\n';
+        if (token.kind === 'text') {
+          result += token.raw != null && display(token.raw) === token.value ? token.raw : encode(token.value);
+        } else if (token.children) {
+          result += token.open;
+          write(token.children);
+          result += '}';
+        } else {
+          if (selection && token.node === selection.node) selection.at = result.length;
+          result += token.raw;
+        }
+        previous = token;
+      }
+    }
+    write(tokens);
+    return result;
+  }
+  return {parse,serialize,display};
+})();
+"""
+
+
+
+TEX_VISUAL = r"""
+function texChip(token, refs) {
+  const chip = document.createElement('span');
+  chip.className = 'tex-chip tex-' + token.kind;
+  chip.contentEditable = 'false';
+  chip.dataset.raw = token.raw;
+  UI.attr(chip,'title','edit.chip',{raw:token.raw});
+  const key = token.label;
+  switch (token.kind) {
+    case 'cite':
+      if (key) chip.textContent = '[' + key + ']';
+      else UI.set(chip,'edit.citation');
+      break;
+    case 'ref':
+      if (refs.get(key) || key) chip.textContent = refs.get(key) || key;
+      else UI.set(chip,'edit.reference');
+      break;
+    case 'label': chip.textContent = '#' + key; break;
+    case 'comment': UI.set(chip,'edit.comment'); break;
+    case 'math':
+      try { katex.render(key,chip,{trust:false,throwOnError:true,strict:'ignore',output:'html'}); }
+      catch { chip.textContent = token.raw; }
+      break;
+    default: chip.textContent = token.raw === '\\ ' ? '␣' : token.raw;
+  }
+  return chip;
+}
+
+// Keep the textarea as the canonical draft for both save paths. Only the visual
+// DOM needs to know how wrappers, chips and plain text map to source offsets.
+function initTexEditor(panel, input, block, file, at) {
+  if (!/\.(tex|bib)$/i.test(file)) return;
+  const foot = panel.querySelector('.edit-foot');
+  const eligible = /\.tex$/i.test(file) && ['paragraph','para'].includes(block?.kind);
+  const initial = eligible && texModel.parse(input.value);
+  if (!initial) {
+    const pill = document.createElement('span');
+    pill.className = 'source-mode';
+    UI.set(pill,block ? 'edit.complex' : 'edit.sourceMode');
+    panel.querySelector('.edit-file').after(pill);
+    return;
+  }
+  const mode = document.createElement('div');
+  mode.className = 'tex-mode';
+  mode.setAttribute('role','group');
+  UI.attr(mode,'aria-label','edit.mode');
+  mode.innerHTML = '<button type="button"></button><button type="button"></button>';
+  const [rich, source] = mode.children;
+  UI.set(rich,'edit.visual');
+  UI.set(source,'edit.source');
+  panel.querySelector('.edit-file').after(mode);
+  const warning = document.createElement('div');
+  warning.className = 'edit-hint';
+  warning.setAttribute('role','status');
+  warning.hidden = true;
+  foot.before(warning);
+  const visual = document.createElement('div');
+  visual.className = 'tex-visual';
+  visual.contentEditable = 'true';
+  visual.setAttribute('role','textbox');
+  UI.attr(visual,'aria-label','edit.visualLabel');
+  visual.setAttribute('aria-multiline','true');
+  visual.spellcheck = false;
+  visual.style.cssText = input.style.cssText;
+  visual.style.removeProperty('height');
+  visual.hidden = true;
+  input.before(visual);
+  const refs = new Map([...panel.parentElement.querySelectorAll('.ref[title]')].map(el=>[el.title,el.textContent]));
+  const originals = new WeakMap();
+  const pref = 'prs_tex_edit_mode';
+  function select(richMode, remember) {
+    warning.hidden = true;
+    input.hidden = richMode;
+    visual.hidden = !richMode;
+    rich.setAttribute('aria-pressed',richMode);
+    source.setAttribute('aria-pressed',!richMode);
+    if (remember) {
+      try { localStorage.setItem(pref,richMode ? 'visual' : 'source'); } catch {}
+    }
+  }
+
+  function showVisual(tokens, offset, remember) {
+    if (!tokens) {
+      UI.set(warning,'edit.complexWarning');
+      warning.hidden = false;
+      input.focus({preventScroll:true});
+      return;
+    }
+    let caret, pos = 0;
+    function paint(parent, items) {
+      for (const t of items) {
+        const start = pos;
+        if (t.kind === 'text') {
+          const node = document.createTextNode(t.value);
+          originals.set(node,t.raw);
+          parent.append(node);
+          if (!caret && offset>=pos && offset<=pos+t.raw.length) {
+            caret = [node,texModel.display(t.raw.slice(0,offset-pos)).length];
+          }
+        } else if (t.children) {
+          const span = document.createElement('span');
+          span.className = 'tex-' + t.kind;
+          span.dataset.open = t.open;
+          parent.append(span);
+          pos += t.open.length;
+          paint(span,t.children);
+        } else {
+          if (!caret && offset>=pos && offset<pos+t.raw.length) caret = [parent,parent.childNodes.length];
+          parent.append(texChip(t,refs));
+        }
+        pos = start + t.raw.length;
+      }
+    }
+    visual.replaceChildren();
+    paint(visual,tokens);
+    select(true,remember);
+    visual.focus({preventScroll:true});
+    if (caret) getSelection().collapse(...caret);
+    else getSelection().collapse(visual,offset ? visual.childNodes.length : 0);
+  }
+
+  function read(parent) {
+    const items = [];
+    for (const node of parent.childNodes) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        items.push({kind:'text',raw:originals.get(node),value:node.data});
+      } else if (node.nodeType === Node.ELEMENT_NODE) {
+        if (node.matches('.tex-chip')) {
+          const kind = node.classList.contains('tex-comment') ? 'comment' : 'macro';
+          items.push({node,kind,raw:node.dataset.raw});
+        } else if (node.dataset.open) {
+          items.push({open:node.dataset.open,children:read(node)});
+        } else if (node.tagName === 'BR') {
+          if (node.nextSibling) items.push({raw:'\n'});
+        } else {
+          // Browsers may introduce divs, line breaks or spans during IME input.
+          if (node.matches('div,p') && node.previousSibling) items.push({raw:'\n'});
+          items.push(...read(node));
+        }
+      }
+    }
+    return items;
+  }
+  function sync(selection) {
+    input.value = texModel.serialize(read(visual),selection);
+    input.dispatchEvent(new Event('input'));
+  }
+  function showSource(chip) {
+    if (!input.hidden) return input.focus({preventScroll:true});
+    const selection = chip ? {node:chip} : null;
+    select(false,true);
+    sync(selection);
+    input.focus({preventScroll:true});
+    if (selection) input.setSelectionRange(selection.at,selection.at+chip.dataset.raw.length);
+  }
+  rich.onclick = () => {
+    if (!visual.hidden) return visual.focus({preventScroll:true});
+    showVisual(texModel.parse(input.value),input.selectionStart,true);
+  };
+  source.onclick = () => showSource();
+  visual.ondblclick = e => {
+    const chip = e.target.closest('.tex-chip');
+    if (chip) { e.preventDefault(); e.stopPropagation(); showSource(chip); }
+  };
+  visual.oninput = () => sync();
+  visual.onpaste = e => {
+    e.preventDefault();
+    document.execCommand('insertText',false,e.clipboardData.getData('text/plain'));
+  };
+  visual.ondrop = e => e.preventDefault();
+  visual.onbeforeinput = e => {
+    if (e.inputType.startsWith('format')) e.preventDefault();
+  };
+  let preferSource = false;
+  try { preferSource = localStorage.getItem(pref)==='source'; } catch {}
+  if (preferSource) select(false,false);
+  else showVisual(initial,at,false);
+}
+function focusEditor(input) {
+  if (input) (input.hidden ? input.parentElement.querySelector('.tex-visual') : input).focus();
+}
+function lockVisual(panel, busy) {
+  const el = panel.querySelector('.tex-visual');
+  if (!el) return;
+  el.inert = busy;
+  if (!busy && el.isConnected && !el.hidden && document.activeElement === document.body) {
+    el.focus({preventScroll:true});
+  }
+  for (const button of panel.querySelectorAll('.tex-mode button')) button.disabled = busy;
+}
+"""
+
+
+
+EDIT_SURFACES = TEX_MODEL + TEX_VISUAL + r"""
+// Read the browser's word selection before focus or a source fetch can change it.
+function editHit(body) {
+  const selection = getSelection();
+  const range = selection?.rangeCount && selection.getRangeAt(0);
+  if (!range || !body.contains(range.startContainer)) return;
+  const prefix = document.createRange();
+  prefix.selectNodeContents(body);
+  prefix.setEnd(range.startContainer, range.startOffset);
+  return {word:range.toString().trim(), offset:prefix.toString().length};
+}
+function editOffset(text, hit) {
+  if (!hit) return 0;
+  const {word, offset} = hit;
+  let best = -1;
+  if (word) {
+    for (let at = text.indexOf(word); at >= 0; at = text.indexOf(word, at + word.length)) {
+      if (best < 0 || Math.abs(at-offset) < Math.abs(best-offset)) best = at;
+    }
+  }
+  return best < 0 ? Math.min(offset, text.length) : best;
+}
+function ignoreEdit(event) {
+  return event.button !== 0 || event.target.closest(
+    'a,button,input,select,textarea,summary,del,[contenteditable],.edit-panel,.threads,.margin-card,.md-table-tools');
+}
+function switchBlock(current, next) {
+  if (!current?.inplace || !next || current.dirty || current.busy) return;
+  const top = next.getBoundingClientRect().top;
+  current.close(false);
+  window.scrollBy(0, next.getBoundingClientRect().top - top);
+}
+function placeInBlock(panel, body, block, notice, latest) {
+  const input = panel.querySelector('textarea');
+  const foot = panel.querySelector('.edit-foot');
+  const file = panel.querySelector('.edit-file');
+  const hint = panel.querySelector('.edit-hint');
+  const style = getComputedStyle(body.querySelector('h1,h2,h3,h4,.md-h1,.md-h2,.md-h3,pre code,p') || body);
+  for (const key of ['fontFamily','fontSize','fontWeight','lineHeight','letterSpacing']) {
+    input.style[key] = style[key];
+  }
+  input.rows = 1;
+  panel.classList.add('edit-inplace');
+  const proposal = !!panel.querySelector('.edit-note');
+  UI.attr(file,'title',proposal ? 'edit.prFile' : latest ? 'edit.syncFile' : 'edit.liveFile',
+          {path:file.textContent, latest});
+  file.textContent = 'L' + block.start_line + (block.end_line === block.start_line ? '' : '–L' + block.end_line);
+  foot.prepend(file);
+  if (notice) UI.set(hint,notice,{latest});
+  hint.hidden = !notice;
+  foot.before(hint);
+  const actions = [
+    ['cancel','Esc','edit.cancel','edit.cancelShort'],
+    ['save','⌘↵','edit.save','edit.saveShort'],
+    proposal ? ['build','⇧⌘↵','edit.redline','edit.redlineShort'] : ['build','⇧⌘↵','edit.build','edit.buildShort'],
+  ];
+  for (const [id,key,action,short] of actions) {
+    const button = panel.querySelector('#edit-' + id);
+    // Bind the label separately so a language switch retains the shortcut.
+    button.removeAttribute('data-i18n');
+    UI.attr(button,'title',action);
+    const label = document.createElement('span');
+    UI.set(label,short);
+    const shortcut = document.createElement('kbd');
+    shortcut.textContent = key;
+    button.replaceChildren(label, shortcut);
+  }
+  body.before(panel);
+  body.parentElement.classList.add('is-editing-inplace');
+}
+function removeEditor(panel, observer) {
+  observer.disconnect();
+  panel.parentElement.classList.remove('is-editing-inplace');
+  panel.remove();
+}
+function sizeEditor(panel, input, onChange) {
+  const inplace = panel.classList.contains('edit-inplace');
   const mirror = panel.querySelector('.edit-mirror');
   function resize() {
+    if (input.hidden) return;
     const y = input.scrollTop;
     input.style.height = 'auto';
     input.style.height = input.scrollHeight + 'px';
+    if (inplace) return;
     input.scrollTop = y;
     mirror.style.width = input.clientWidth + 'px';
     mirror.replaceChildren(...input.value.split('\n').map((line, i) => {
       const row = document.createElement('div');
-      row.dataset.line = start+i;
+      row.dataset.line = i+1;
       row.textContent = line;
       return row;
     }));
     mirror.style.transform = 'translateY(' + -input.scrollTop + 'px)';
   }
-  input.onscroll = () => mirror.style.transform = 'translateY(' + -input.scrollTop + 'px)';
+  if (!inplace) input.onscroll = () => mirror.style.transform = 'translateY(' + -input.scrollTop + 'px)';
   input.oninput = () => { onChange(); resize(); };
-  const observer = new ResizeObserver(resize);
+  let width = panel.clientWidth;
+  const observer = new ResizeObserver(() => {
+    if (panel.clientWidth === width) return;
+    width = panel.clientWidth;
+    resize();
+  });
   observer.observe(panel);
   resize();
   return observer;
@@ -1900,18 +2380,22 @@ EDIT_CLIENT = r"""
   const route = isLatex ? '/en' : '/';
   const base = $('sel-base').value, target = $('sel-target').value;
   const latest = [...$('sel-target').options].map(o => o.value).filter(v => v !== 'live').at(-1);
-  const fullLabel = isLatex ? '编辑整节 .tex' : '编辑整章';
-  const hint = target === 'live'
-    ? '保存将更新实时工作稿' + (latest ? '并同步至最新版本 ' + latest : '')
-    : target === latest
-      ? '保存将同步更新最新版本 ' + latest + ' 与实时工作稿（历史版本保持只读）'
-      : '历史版本只读；保存将更新实时工作稿并同步至最新版本 ' + latest;
+  const fullLabel = isLatex ? 'edit.section' : 'edit.chapter';
+  const hint = target === 'live' ? (latest ? 'edit.syncHint' : 'edit.liveHint')
+    : target === latest ? 'edit.latestHint' : 'edit.historyHint';
   const storageKey = 'prs_edit_return_' + kind;
   let editor, opening = false;
 
+  function editToast(key, args) {
+    showToast(UI.text(key,args));
+  }
+
   // Only navigation state crosses the reload. Never store manuscript text in browser storage.
   function refresh(state, a, b) {
-    const url = route + '?' + new URLSearchParams({base:a, target:b});
+    const params = new URLSearchParams(location.search);
+    params.set('base',a);
+    params.set('target',b);
+    const url = route + '?' + params;
     sessionStorage.setItem(storageKey, JSON.stringify({...state, url}));
     editor = null;
     location.assign(url);
@@ -1924,23 +2408,26 @@ EDIT_CLIENT = r"""
     } catch { return; }
     if (!state || state.url !== location.pathname + location.search) return;
     returningFromEdit = true;
-    const {pid, chapter, top, scroll, message, pdf} = state;
+    const {pid, chapter, top, scroll, message, pdf, start} = state;
+    // Syncing the latest snapshot can remove earlier deletion rows and renumber the diff.
+    const savedPid = start == null ? pid : Object.keys(META).find(key =>
+      META[key].chapter === chapter && META[key].edit?.raw_start === start) || pid;
     const position = () => {
-      const anchor = pid ? getVisibleAnchor(pid) : $(chapter);
+      const anchor = savedPid ? getVisibleAnchor(savedPid) : $(chapter);
       window.scrollTo({top:anchor ? scrollY + anchor.getBoundingClientRect().top - top : scroll || 0,
         behavior:'instant'});
       restoringPosition = false;
     };
     requestAnimationFrame(position);
     document.fonts.ready.then(position);
-    showToast(message);
+    if (message?.key) editToast(message.key,message.args);
     if (pdf) {
       clearTimeout(toastTimer);
       const redline = '/pdf?' + new URLSearchParams({mode:'redline', base, target});
-      for (const [url, label] of [['/pdf','查看 PDF'],[redline,'红线 Diff']]) {
+      for (const [url, label] of [['/pdf','edit.viewPdf'],[redline,'edit.viewRedline']]) {
         const link = document.createElement('a');
         link.href = url;
-        link.textContent = label;
+        UI.set(link,label);
         $('toast-msg').append(link);
       }
       toastTimer = setTimeout(() => $('toast').classList.remove('show'), 10000);
@@ -1957,16 +2444,17 @@ EDIT_CLIENT = r"""
       saveWorker.onerror = () => {
         saveWorker.terminate();
         saveWorker = null;
-        reject(new Error('无法启动保存服务，请重试'));
+        reject(Object.assign(new Error(UI.t('edit.workerFailure')), {key:'edit.workerFailure'}));
       };
       saveWorker.postMessage({isLatex, revision, payload});
     });
   }
 
-  function available() {
+  function available(switchTo) {
+    switchBlock(editor, switchTo);
     if (!editor && !opening) return true;
-    editor?.input.focus();
-    showToast('请先保存或取消当前编辑');
+    focusEditor(editor?.input);
+    editToast('edit.unsaved');
     return false;
   }
   if (EDIT.next_version) {
@@ -1974,9 +2462,9 @@ EDIT_CLIENT = r"""
     button.className = 'tone-btn';
     button.id = 'md-snapshot';
     button.dataset.variant = 'secondary';
-    button.textContent = '保存快照 (' + EDIT.next_version + ')';
-    button.title = '保存当前工作稿的全部章节';
-    const compact = matchMedia('(max-width: 1160px)');
+    UI.set(button,'edit.snapshot',{version:EDIT.next_version});
+    UI.attr(button,'title','edit.snapshotHint');
+    const compact = matchMedia('(max-width: 1520px)');
     const place = () => compact.matches ? $('md-versions').append(button) : $('md-pair').after(button);
     compact.addEventListener('change', place);
     place();
@@ -1990,8 +2478,8 @@ EDIT_CLIENT = r"""
         const result = await response.json();
         if (!response.ok) throw new Error(result.error);
         const id = result.version.id;
-        refresh({message:'已保存快照 ' + id,scroll:scrollY}, latest || id, id);
-      } catch (e) { showToast(e.message); button.disabled = false; }
+        refresh({message:{key:'edit.snapshotSaved',args:{version:id}},scroll:scrollY}, latest || id, id);
+      } catch (e) { editToast('edit.snapshotFailure',{detail:e.message}); button.disabled = false; }
     };
   }
 
@@ -2000,8 +2488,8 @@ EDIT_CLIENT = r"""
     button.type = 'button';
     button.className = 'tone-btn ' + (anchor ? 'edit-trigger' : 'file-edit');
     button.dataset.variant = 'secondary';
-    button.title = hint;
-    button.textContent = anchor ? '编辑' : fullLabel;
+    UI.attr(button,'title',hint,{latest});
+    UI.set(button,anchor ? 'edit.button' : fullLabel);
     button.onclick = () => openEditor(section, anchor, button);
     return button;
   }
@@ -2010,9 +2498,17 @@ EDIT_CLIENT = r"""
     const header = section.querySelector('.chap-hdr');
     header.querySelector('.chap-hdr-right').before(editButton(section));
     for (const note of section.querySelectorAll('.note-trigger')) {
-      note.after(editButton(section, note.closest('[data-kind]')));
+      const anchor = note.closest('[data-kind]');
+      if (anchor.dataset.kind !== 'del') note.after(editButton(section, anchor));
     }
   }
+  $('content-well').addEventListener('dblclick', e => {
+    if (ignoreEdit(e)) return;
+    const body = e.target.closest('.para-body,.sbs-text');
+    const button = body?.parentElement.querySelector(':scope > .edit-trigger');
+    if (!button) return;
+    openEditor(button.closest('section.chap'), button.closest('[data-kind]'), button, editHit(body));
+  });
 
   function matchBlock(source, anchor) {
     const ref = META[anchor.dataset.pid]?.edit;
@@ -2027,97 +2523,101 @@ EDIT_CLIENT = r"""
     return matches.length === 1 ? matches[0] : null;
   }
 
-  async function openEditor(section, anchor, button) {
-    if (!available()) return;
+  async function openEditor(section, anchor, button, hit) {
+    clearSelectionBar();
+    getSelection()?.removeAllRanges();
+    if (!available(anchor || section)) return;
     opening = true;
     try {
       const response = await fetch(api + 'source?' + new URLSearchParams({[kind]:section.id}), {cache:'no-store'});
       const source = await response.json();
-      if (!response.ok || !source.writable) throw new Error(source.error || '实时文件不可写');
+      if (!response.ok || !source.writable) return editToast('edit.readOnly');
       const block = anchor && matchBlock(source, anchor);
-      const warning = anchor && !block ? '无法唯一定位该段落，已打开最新完整文件。' : '';
-      mount(section, block ? anchor : null, button, source, block, warning);
-    } catch (e) { showToast(e.message); }
+      const warning = anchor && !block ? 'edit.ambiguous' : '';
+      mount(section, block ? anchor : null, button, source, block, warning, null, hit);
+    } catch (e) { editToast('edit.openFailure',{detail:e.message}); }
     finally { opening = false; }
   }
 
-  function mount(section, anchor, button, source, block, warning, draft) {
+  function mount(section, anchor, button, source, block, warning, draft, hit) {
     const panel = document.createElement(anchor ? 'div' : 'dialog');
     panel.className = 'edit-panel';
     panel.setAttribute('aria-labelledby','edit-title');
     panel.append($('edit-template').content.cloneNode(true));
-    let host = panel;
-    if (!anchor) {
-      document.body.append(panel);
-      panel.showModal();
-    } else {
-      if (anchor.tagName === 'TR') {
-        host = document.createElement('tr');
-        host.className = 'edit-row';
-        const cell = host.insertCell();
-        cell.colSpan = 2;
-        cell.append(panel);
-      }
-      anchor.after(host);
-      anchor.classList.add('editing-source');
-    }
-    const input = $('source-input'), save = $('edit-save'), build = $('edit-build');
-    const cancel = $('edit-cancel'), merge = $('edit-merge');
+    const get = selector => panel.querySelector(selector);
+    const input = get('textarea'), save = get('#edit-save'), build = get('#edit-build');
+    const cancel = get('#edit-cancel'), merge = get('#edit-merge');
     const error = panel.querySelector('.edit-error'), details = panel.querySelector('details');
     const start = block?.start_line || 1;
     const top = (anchor || section).getBoundingClientRect().top;
     const scroll = scrollY;
     const raw = block ? block.raw : source.content;
     const newline = (raw.match(/\r\n?|\n/) || source.content.match(/\r\n?|\n/))?.[0] || '\n';
-    const state = editor = {input, busy:false, dirty:draft != null};
+    const state = editor = {input, inplace:!!anchor, close, busy:false, dirty:draft != null};
     input.value = raw;
     let original = input.value, revision = source.etag, conflict;
-    $('edit-title').textContent = anchor ? (isLatex ? '编辑 LaTeX' : '编辑 Markdown') : fullLabel;
-    panel.querySelector('.edit-file').textContent = source.file + (block ? ' · L' + start + '–' + block.end_line : '');
-    panel.querySelector('.edit-hint').textContent = warning + hint;
-    panel.querySelector('.edit-keys').textContent = '⌘↵ 保存' + (EDIT.rebuild ? ' · ⇧⌘↵ 重编 PDF' : '') + ' · Esc 取消';
+    UI.set(get('#edit-title'),anchor ? (isLatex ? 'edit.tex' : 'edit.md') : fullLabel);
+    get('.edit-file').textContent = source.file + (block ? ' · L' + start + '–' + block.end_line : '');
+    UI.set(merge,'edit.merge');
     build.hidden = !EDIT.rebuild;
     if (EDIT.rebuild) save.dataset.variant = 'secondary';
+    if (anchor) {
+      const body = button.parentElement.querySelector(isLatex && document.body.classList.contains('en-raw')
+        ? '.latex-raw' : '.para-body,.sbs-text');
+      placeInBlock(panel, body, block, target !== 'live' && target !== latest ? hint : '', latest);
+    } else {
+      // A native modal makes the top bar inert. Keep the same switcher available here.
+      get('.edit-head').append(UI.button());
+      get('.edit-hint').innerHTML = (warning ? UI.html(warning) + ' ' : '') + UI.html(hint,{latest});
+      UI.set(cancel,'edit.cancel');
+      UI.set(save,'edit.save');
+      UI.set(build,'edit.build');
+      document.body.append(panel);
+      panel.showModal();
+    }
 
     function inspect(label, text) {
-      details.querySelector('summary').textContent = label;
+      UI.set(details.querySelector('summary'),label);
       details.querySelector('pre').textContent = text;
       details.hidden = false;
       details.open = true;
     }
-    if (draft != null) inspect('之前的草稿 · 请对照上方最新文件手动合并', draft);
-    const observer = numberEditorLines(panel, input, start, () => {
-      state.dirty = input.value !== original || draft != null;
+    if (draft != null) inspect('edit.previousDraft', draft);
+    const observer = sizeEditor(panel, input, () => {
+      state.dirty = input.value !== original || draft != null || !!conflict;
     });
-    bubble.style.display = 'none';
-    if (anchor && panel.getBoundingClientRect().bottom > innerHeight - 16) {
-      panel.scrollIntoView({block:'center', behavior:'instant'});
-    }
+    const at = anchor ? editOffset(input.value, hit) : 0;
     input.focus({preventScroll:true});
-    input.setSelectionRange(0,0);
+    input.setSelectionRange(at,at);
+    if (isLatex) initTexEditor(panel,input,block,source.file,at);
 
-    function close() {
+    function close(focus = true) {
       if (state.busy) return;
-      observer.disconnect();
       if (!anchor) panel.close();
-      host.remove();
-      anchor?.classList.remove('editing-source');
+      removeEditor(panel, observer);
       editor = null;
-      button.focus({preventScroll:true});
+      if (focus) button.focus({preventScroll:true});
     }
-    cancel.onclick = close;
+    cancel.onclick = () => close();
     panel.oncancel = e => { e.preventDefault(); close(); };
     merge.onclick = () => {
       const unsaved = input.value;
       close();
-      mount(section, null, button, conflict, null, '已载入磁盘版本。', unsaved);
+      mount(section, null, button, conflict, null, 'edit.loaded', unsaved);
     };
 
+    function warn(key, args) {
+      UI.set(error,key,args);
+      error.hidden = false;
+      error.scrollIntoView({block:'nearest'});
+    }
     async function submit(rebuild) {
       if (state.busy || conflict) return;
       state.busy = input.readOnly = save.disabled = build.disabled = cancel.disabled = true;
-      const action = rebuild ? build : save, label = action.textContent;
-      action.textContent = rebuild ? '编译中…' : '保存中…';
+      lockVisual(panel,true);
+      const control = rebuild ? build : save;
+      const action = anchor ? control.firstElementChild : control, label = action.dataset.i18n;
+      UI.set(action,rebuild ? 'edit.building' : 'edit.saving');
       error.hidden = true;
       const content = input.value === original ? (block?.raw ?? source.content) :
         input.value.replace(/\n/g, newline);
@@ -2127,13 +2627,17 @@ EDIT_CLIENT = r"""
       if (block && !isLatex) Object.assign(payload, {start_line:block.start_line, end_line:block.end_line});
       try {
         const {status, result} = await postEdit(payload, revision);
-        if (status === 412) {
-          conflict = result;
-          inspect('当前磁盘内容 · 草稿仍在上方', result.content);
-          save.hidden = build.hidden = true;
-          merge.hidden = false;
+        if (status === 412 || status === 409) {
+          state.dirty = true;
+          if (result.content != null) {
+            conflict = result;
+            inspect('edit.disk', result.content);
+            save.hidden = build.hidden = true;
+            merge.hidden = false;
+          }
+          return warn('edit.conflict');
         }
-        if (status !== 200 || !result.saved) throw new Error(result.error || '保存失败');
+        if (status !== 200 || !result.saved) return warn('edit.saveFailure',{detail:result.error || ''});
         const report = result.build;
         if (report && !report.ok) {
           // The source write succeeded. A correction must use its new revision and range.
@@ -2142,22 +2646,21 @@ EDIT_CLIENT = r"""
           else source.content = content;
           original = input.value;
           state.dirty = false;
-          inspect('LaTeX 编译日志', report.log || report.error);
-          throw new Error('源码已保存，PDF 编译失败。上次成功的 PDF 已保留，请修正后重试。');
+          inspect('edit.log', report.log || report.error);
+          return warn('edit.buildFailure');
         }
-        const message = report ? '已保存并重编 PDF · ' + (report.pages || '?') + ' 页 · Overfull ' +
-          report.overfull_hbox : '已保存实时工作稿' + (result.latest ? '并同步至 ' + result.latest : '');
+        const message = report ? {key:'edit.built',args:{pages:report.pages || '?',count:report.overfull_hbox}}
+          : result.latest ? {key:'edit.synced',args:{version:result.latest}} : {key:'edit.saved'};
         // Another tab may have created a new snapshot while the editor was open.
         const historical = target !== 'live' && target !== result.latest;
-        refresh({pid:anchor?.dataset.pid, chapter:section.id, scroll, top, message, pdf:!!report},
+        refresh({pid:anchor?.dataset.pid, start:block?.raw_start, chapter:section.id, scroll, top, message, pdf:!!report},
                 historical ? target : base, historical ? result.latest || 'live' : target);
       } catch (e) {
-        error.hidden = false;
-        error.textContent = e.message;
-        error.scrollIntoView({block:'nearest'});
+        warn(e.key || 'edit.saveFailure',{detail:e.message});
       } finally {
         state.busy = input.readOnly = save.disabled = build.disabled = cancel.disabled = false;
-        action.textContent = label;
+        lockVisual(panel,false);
+        UI.set(action,label);
       }
     }
     save.onclick = () => submit(false);
@@ -2178,8 +2681,8 @@ EDIT_CLIENT = r"""
     e.returnValue = '';
   });
   document.addEventListener('click', e => {
-    if (!editor || e.target.closest('.edit-panel')) return;
-    if (e.target.closest('.topbar, .note-trigger, .has-annot-dot, .margin-card, .nav-item')) {
+    if (!editor || e.target.closest('.edit-panel, .lang-toggle, .mobile-more')) return;
+    if (e.target.closest('.topbar, #mobile-tools .tools-row, .note-trigger, .has-annot-dot, .margin-card, .nav-item')) {
       e.preventDefault();
       e.stopPropagation();
       available();
@@ -2205,7 +2708,7 @@ let returningFromEdit = false;
     fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
     <path d="M5 2.5 10.5 8 5 13.5" transform="rotate(${direction} 8 8)"/></svg>`;
   const icon = (id, label, angle) => `<button class="tone-btn" data-variant="ghost" data-size="icon"
-    type="button" id="${id}" title="${label}" aria-label="${label}">${arrow(angle)}</button>`;
+    type="button" id="${id}" ${UI.attrs('title',label)} ${UI.attrs('aria-label',label)}>${arrow(angle)}</button>`;
 
   // Keep the full labels and every comparison link available in one popover.
   const [versions, tools] = all('.tb-group', bar);
@@ -2216,33 +2719,33 @@ let returningFromEdit = false;
   versions.hidden = true;
   for (const select of [$('sel-base'), $('sel-target')]) {
     const label = document.createElement('label');
-    label.textContent = select === $('sel-base') ? '基准' : '目标';
+    label.innerHTML = UI.html(select === $('sel-base') ? 'base' : 'target');
     versions.append(label);
     label.append(select);
   }
   const left = document.createElement('div');
   left.className = 'tb-group';
   left.innerHTML = `<button class="tone-btn" id="md-pair" data-variant="secondary"
-    aria-controls="md-versions" aria-expanded="false"><span>${base} → ${target}</span> ${arrow(90)}</button>`;
+    aria-controls="md-versions" aria-expanded="false"><span>${base === 'live' ? UI.html('live') : base} → ${target === 'live' ? UI.html('live') : target}</span> ${arrow(90)}</button>`;
   left.append(versions, modes, tools.querySelector('.tone-switch-wrap'));
   tools.querySelector('.tb-divider').remove();
   tools.insertAdjacentHTML('afterbegin', `
-    <div class="md-step" role="group" aria-label="浏览改动">
-      ${icon('md-prev', '上一改动 [', -90)}
+    <div class="md-step" role="group" ${UI.attrs('aria-label','browse')}>
+      ${icon('md-prev', 'prev', -90)}
       <span id="md-step-count" class="tone-tabular"></span>
-      ${icon('md-next', '下一改动 ]', 90)}
+      ${icon('md-next', 'next', 90)}
     </div>
     <button class="tone-btn" data-variant="ghost" id="md-search" aria-expanded="false"
-      aria-controls="md-find" title="搜索全文（/ 或 ⌘K）">
+      aria-controls="md-find" ${UI.attrs('title','find')}>
       <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
-        <circle cx="8.5" cy="8.5" r="6"/><path d="M13 13l4.5 4.5"/></svg>搜索 <kbd>/</kbd>
+        <circle cx="8.5" cy="8.5" r="6"/><path d="M13 13l4.5 4.5"/></svg>${UI.html('search')}<kbd>/</kbd>
     </button>
     <div id="md-find" class="md-popover" role="search" hidden>
-      <input class="tone-field" id="md-query" type="search" placeholder="搜索当前视图" aria-label="搜索当前视图" autocomplete="off">
+      <input class="tone-field" id="md-query" type="search" ${UI.attrs('placeholder','searchView')} ${UI.attrs('aria-label','searchView')} autocomplete="off">
       <span id="md-result" class="tone-tabular" role="status"></span>
-      ${icon('md-hit-prev', '上一处（Shift + Enter）', -90)}
-      ${icon('md-hit-next', '下一处（Enter）', 90)}
-      <button class="tone-btn" data-variant="ghost" data-size="icon" id="md-find-close" aria-label="关闭搜索">✕</button>
+      ${icon('md-hit-prev', 'prevHit', -90)}
+      ${icon('md-hit-next', 'nextHit', 90)}
+      <button class="tone-btn" data-variant="ghost" data-size="icon" id="md-find-close" ${UI.attrs('aria-label','closeSearch')}>✕</button>
     </div>`);
   bar.prepend(left);
   if (isLatex) {
@@ -2250,14 +2753,14 @@ let returningFromEdit = false;
     const actions = document.createElement('div');
     actions.className = 'tb-group';
     actions.innerHTML = `
-      <button id="en-snapshot" class="tone-btn" data-variant="secondary" title="保存最新 LaTeX 稿 (live)">保存快照</button>
-      <a class="tone-btn" data-variant="secondary" href="/pdf?mode=redline&${pair}">查看红线 PDF</a>`;
-    const compact = matchMedia('(max-width: 1240px)');
+      <button id="en-snapshot" class="tone-btn" data-variant="secondary" ${UI.attrs('title','snapshotTitle')}>${UI.html('snapshot')}</button>
+      <a class="tone-btn" data-variant="secondary" href="/pdf?mode=redline&${pair}">${UI.html('redlineLink')}</a>`;
+    const compact = matchMedia('(max-width: 1570px)');
     const placeActions = () => compact.matches ? versions.append(actions) : $('md-pair').after(actions);
     compact.addEventListener('change', placeActions);
     placeActions();
     modes.insertAdjacentHTML('afterend', `
-      <button id="en-raw" class="tone-btn" data-variant="secondary" aria-pressed="false">Raw LaTeX</button>`);
+      <button id="en-raw" class="tone-btn" data-variant="secondary" aria-pressed="false">${UI.html('raw')}</button>`);
     $('en-snapshot').onclick = async e => {
       const entry = await saveSnapshot(e.currentTarget);
       if (entry) location.assign('/en');
@@ -2275,7 +2778,17 @@ let returningFromEdit = false;
       updateView();
     });
   }
-  $('md-pair').title = [$('sel-base'), $('sel-target')].map(s => s.selectedOptions[0]?.text).join('\n');
+  function pairTitle() {
+    $('md-pair').title = [$('sel-base'), $('sel-target')].map(s => s.selectedOptions[0]?.text).join('\n');
+  }
+  pairTitle();
+  UI.preservePosition(keepPlace);
+  UI.onChange(() => {
+    pairTitle();
+    layoutMarginNotes();
+    updateTables();
+    schedulePosition();
+  });
   function showVersions(open) {
     versions.hidden = !open;
     $('md-pair').setAttribute('aria-expanded', open);
@@ -2283,7 +2796,7 @@ let returningFromEdit = false;
   }
   $('md-pair').onclick = () => showVersions(versions.hidden);
   document.addEventListener('click', e => {
-    if (!e.target.closest('#md-versions, #md-pair')) showVersions(false);
+    if (!e.target.closest('#md-versions, #md-pair, .lang-toggle')) showVersions(false);
   });
 
   // Track a stable block identifier across layout changes, not an absolute Y.
@@ -2296,7 +2809,7 @@ let returningFromEdit = false;
   const visible = el => el.getClientRects().length > 0;
   const empty = document.createElement('div');
   empty.className = 'md-empty';
-  empty.textContent = '当前版本之间没有改动';
+  UI.set(empty, 'noChanges');
   main.append(empty);
 
   const positionKey = 'prs_doc_pos:' + (isLatex ? '/en' : '/');
@@ -2380,7 +2893,7 @@ let returningFromEdit = false;
   function setCurrent(i) {
     if (current === i) return;
     current = i;
-    $('md-step-count').textContent = `改动 ${i + 1} / ${changes.length}`;
+    UI.set($('md-step-count'), 'change', {index:i + 1, total:changes.length});
   }
   function syncPosition() {
     frame = 0;
@@ -2456,7 +2969,9 @@ let returningFromEdit = false;
     displayMode(next);
     updateView();
   });
-  phone.addEventListener('change', () => window.setMode(preferredMode()));
+  phone.addEventListener('change', () => {
+    if (!main.querySelector('.edit-inplace')) window.setMode(preferredMode());
+  });
   window.toggleOnlyChanges = force => keepPlace(() => {
     only = typeof force === 'boolean' ? force : !only;
     displayChanges(only);
@@ -2494,7 +3009,7 @@ let returningFromEdit = false;
   }
   function showHit(index, move = true) {
     hit = hits.length ? (index + hits.length) % hits.length : -1;
-    $('md-result').textContent = query.value.trim() ? (hits.length ? `${hit+1} / ${hits.length}` : '无匹配') : '';
+    $('md-result').innerHTML = query.value.trim() ? (hits.length ? `${hit+1} / ${hits.length}` : UI.html('noMatch')) : '';
     $('md-hit-prev').disabled = $('md-hit-next').disabled = !hits.length;
     CSS.highlights?.delete('md-hit');
     if (hit < 0) return;
@@ -2586,20 +3101,20 @@ let returningFromEdit = false;
     const tools = document.createElement('div');
     tools.className = 'md-table-tools';
     tools.hidden = true;
-    tools.innerHTML = `<button aria-label="表格向左滚动">${arrow(180)}</button>
-      <span>横向滚动</span><button aria-label="表格向右滚动">${arrow(0)}</button>`;
+    tools.innerHTML = `<button ${UI.attrs('aria-label','tableLeft')}>${arrow(180)}</button>
+      ${UI.html('scroll')}<button ${UI.attrs('aria-label','tableRight')}>${arrow(0)}</button>`;
     const [back, forward] = all('button', tools);
     back.onclick = () => wrap.scrollBy({left:-wrap.clientWidth * .7, behavior:reduced.matches?'instant':'smooth'});
     forward.onclick = () => wrap.scrollBy({left:wrap.clientWidth * .7, behavior:reduced.matches?'instant':'smooth'});
     if (peer) {
       const expand = document.createElement('button');
-      expand.textContent = '上下对照';
+      UI.set(expand, 'stack');
       expand.setAttribute('aria-pressed', 'false');
       expand.onclick = () => {
         const top = topOf(row);
         const on = row.classList.toggle('md-expanded');
         all('.md-table-tools button:last-child', row).forEach(button => {
-          button.textContent = on ? '恢复并排' : '上下对照';
+          UI.set(button, on ? 'restore' : 'stack');
           button.setAttribute('aria-pressed', on);
         });
         updateTables();
@@ -2646,7 +3161,8 @@ let returningFromEdit = false;
   // without version fields are legacy data and still attach by paragraph ID.
   const inPair = a => (!a.base_version || a.base_version === base) &&
                        (!a.target_version || a.target_version === target);
-  const pairName = a => [a.base_version, a.target_version].filter(Boolean).join(' → ');
+  const pairIds = a => [a.base_version, a.target_version].filter(Boolean);
+  const pairName = a => pairIds(a).map(id => id === 'live' ? UI.t('live') : id).join(' → ');
   const modal = $('modal-bg');
   const saveButton = modal.querySelector('[data-variant="primary"]');
   const shell = document.querySelector('.shell');
@@ -2654,22 +3170,22 @@ let returningFromEdit = false;
   let version, saving = false, filter = 'all', focusBefore, highlightTimer;
   drawer.inert = true;
   drawer.querySelector('.drawer-title').insertAdjacentHTML('afterend', `
-    <button id="md-copy" class="tone-btn" data-variant="secondary" title="复制全部批注为 Markdown">复制 Markdown</button>`);
+    <button id="md-copy" class="tone-btn" data-variant="secondary" ${UI.attrs('title','copyAll')}>${UI.html('copy')}</button>`);
   $('drawer-body').insertAdjacentHTML('beforebegin', `
     <div class="md-filter-bar">
-      <div class="tone-seg md-filters" role="group" aria-label="批注状态">
-        <button class="tone-seg-item" data-filter="all">全部</button>
-        <button class="tone-seg-item" data-filter="open">待处理</button>
-        <button class="tone-seg-item" data-filter="resolved">已解决</button>
+      <div class="tone-seg md-filters" role="group" ${UI.attrs('aria-label','state')}>
+        <button class="tone-seg-item" data-filter="all">${UI.html('all')}</button>
+        <button class="tone-seg-item" data-filter="open">${UI.html('open')}</button>
+        <button class="tone-seg-item" data-filter="resolved">${UI.html('resolved')}</button>
       </div>
       <span id="md-filter-count" class="tone-tabular"></span>
     </div>`);
-  notesButton.title = '批注列表 · 数字为待处理条数';
+  UI.attr(notesButton, 'title', 'noteCount');
   $('toast').setAttribute('role','status');
 
-  function feedback(message, error = false) {
+  function feedback(key, error = false, args) {
     $('toast').classList.toggle('md-error', error);
-    showToast(message);
+    showToast(UI.text(key,args));
   }
   function mark(pid) {
     clearTimeout(highlightTimer);
@@ -2677,7 +3193,7 @@ let returningFromEdit = false;
     all('.margin-card',rail).forEach(el => el.classList.toggle('active', el.dataset.pid === pid));
   }
   function pointTo(pid, el) {
-    if (!el) return feedback('当前版本中找不到原段落', true);
+    if (!el) return feedback('missing', true);
     reveal(el);
     mark(pid);
     highlightTimer = setTimeout(() => mark(null), 1700);
@@ -2737,18 +3253,25 @@ let returningFromEdit = false;
       <div class="annot-hdr">
         <span class="annot-tag"></span>
         <span class="annot-actions">
-          <button class="annot-act-btn" data-action="resolve">${a.resolved ? '重开' : '解决'}</button>
-          <button class="annot-act-btn" data-action="edit">编辑</button>
-          <button class="annot-act-btn del" data-action="delete">删除</button>
+          <button class="annot-act-btn" data-action="resolve">${UI.html(a.resolved ? 'reopen' : 'resolve')}</button>
+          <button class="annot-act-btn" data-action="edit">${UI.html('edit')}</button>
+          <button class="annot-act-btn del" data-action="delete">${UI.html('delete')}</button>
         </span>
       </div>
       <div class="annot-quote"></div>
       <div class="annot-text"></div>`;
     const [chapter, pair] = all('.md-context span',card);
     chapter.textContent = a.chapter_title || a.chapter || a.pid;
-    pair.textContent = pairName(a);
+    pairIds(a).forEach((id, i) => {
+      if (i) pair.append(' → ');
+      pair.append(id === 'live' ? UI.text('live') : id);
+    });
     pair.title = a.updated_at || '';
-    card.querySelector('.annot-tag').textContent = (a.resolved ? '已解决 · ' : '') + (a.tag || DEFAULT_TAG);
+    const tag = card.querySelector('.annot-tag');
+    if (a.resolved) tag.innerHTML = UI.html('resolved') + ' · ';
+    const key = tagKey(a.tag || DEFAULT_TAG);
+    if (key) tag.insertAdjacentHTML('beforeend', UI.html(key));
+    else tag.append(a.tag);
     const quote = card.querySelector('.annot-quote');
     if (a.selected_quote) quote.textContent = '“' + a.selected_quote + '”';
     else quote.remove();
@@ -2759,14 +3282,14 @@ let returningFromEdit = false;
     }
     card.onkeydown = e => { if (e.target === card && e.key === 'Enter') jumpNote(a); };
     card.onclick = e => {
-      switch (e.target.dataset.action) {
+      switch (e.target.closest('[data-action]')?.dataset.action) {
         case 'edit': return window.editNote(a.id);
         case 'resolve': {
           const next = ANNOTATIONS.map(n => n === a ? {...n, resolved:!a.resolved, updated_at:stamp()} : n);
-          return commit(next, a.resolved ? '已重新打开' : '已标记为已解决');
+          return commit(next, a.resolved ? 'reopened' : 'marked');
         }
         case 'delete':
-          if (confirm('删除这条批注？')) commit(ANNOTATIONS.filter(n => n !== a), '批注已删除');
+          if (confirm(UI.t('confirmDelete'))) commit(ANNOTATIONS.filter(n => n !== a), 'deleted');
           return;
         default: jumpNote(a);
       }
@@ -2789,7 +3312,7 @@ let returningFromEdit = false;
       btn.dataset.active = btn.dataset.filter === filter;
       btn.setAttribute('aria-pressed', btn.dataset.active);
     });
-    $('md-filter-count').textContent = list.length + ' 条';
+    UI.set($('md-filter-count'), 'count', {count:list.length});
     $('md-copy').disabled = !ANNOTATIONS.length;
     $('total-cnt').textContent = ANNOTATIONS.filter(n => !n.resolved).length;
     all('.nav-annot-cnt').forEach(el => {
@@ -2799,7 +3322,7 @@ let returningFromEdit = false;
     });
     const body = $('drawer-body');
     body.replaceChildren(...list.map(a => noteCard(a,false)));
-    if (!list.length) body.innerHTML = '<div class="empty-well">暂无符合条件的批注</div>';
+    if (!list.length) body.innerHTML = '<div class="empty-well">' + UI.html('none') + '</div>';
     rail.replaceChildren(...attached.map(a => noteCard(a,true)));
     all('.has-annot-dot',main).forEach(el => el.remove());
     for (const host of all('.para, .sbs-cell', main)) {
@@ -2807,7 +3330,7 @@ let returningFromEdit = false;
       if (!counts.has(pid)) continue;
       const btn = document.createElement('button');
       btn.className = 'has-annot-dot tone-tabular';
-      btn.title = '定位批注';
+      UI.attr(btn, 'title', 'locate');
       btn.innerHTML = ICON_MSG + counts.get(pid);
       btn.onclick = () => showCards(pid);
       host.append(btn);
@@ -2827,24 +3350,24 @@ let returningFromEdit = false;
   });
   $('md-copy').onclick = async () => {
     const md = ANNOTATIONS.map(a => {
-      const header = [a.chapter_title || a.chapter, pairName(a), a.tag].filter(Boolean).join(' · ');
+      const header = [a.chapter_title || a.chapter, pairName(a), tagKey(a.tag) ? UI.t(tagKey(a.tag)) : a.tag].filter(Boolean).join(' · ');
       const quote = a.selected_quote ? '\n\n  > ' + a.selected_quote.replace(/\n/g,'\n  > ') : '';
       return `- [${a.resolved ? 'x' : ' '}] **${header}**${quote}\n\n  ${(a.comment || '').replace(/\n/g,'\n  ')}`;
     }).join('\n\n');
     try {
       await navigator.clipboard.writeText(md);
-      feedback(`已复制全部 ${ANNOTATIONS.length} 条批注`);
-    } catch { feedback('无法访问剪贴板，请允许复制后重试',true); }
+      feedback('copied',false,{count:ANNOTATIONS.length});
+    } catch { feedback('clipboard',true); }
   };
 
   // Never let a failed GET become a writable empty list, or a failed POST
   // replace the last confirmed UI state. Preserve every legacy and extra field.
-  const stamp = () => new Date().toLocaleTimeString('zh-CN', {hour12:false});
+  const stamp = () => new Date().toLocaleTimeString(UI.lang, {hour12:false});
   async function readNotes() {
     const response = await fetch(NOTES_URL, {cache:'no-store'});
-    if (!response.ok) throw new Error('无法读取批注');
+    if (!response.ok) throw Object.assign(new Error(), {key:'readFailed'});
     const notes = await response.json();
-    if (!Array.isArray(notes) || !response.headers.get('ETag')) throw new Error('批注文件格式错误');
+    if (!Array.isArray(notes) || !response.headers.get('ETag')) throw Object.assign(new Error(), {key:'invalidNotes'});
     version = response.headers.get('ETag');
     ANNOTATIONS = notes;
     keepPlace(renderNotes);
@@ -2860,9 +3383,9 @@ let returningFromEdit = false;
       });
       if (response.status === 412) {
         await readNotes();
-        throw new Error('其他窗口已更新批注。本次未保存，请核对后重试。');
+        throw Object.assign(new Error(), {key:'staleNotes'});
       }
-      if (!response.ok) throw new Error('保存失败，请重试');
+      if (!response.ok) throw Object.assign(new Error(), {key:'writeFailed'});
       version = response.headers.get('ETag');
       ANNOTATIONS = next;
       if (modal.style.display === 'flex' && filter === 'resolved' && !editingId) filter = 'all';
@@ -2870,7 +3393,7 @@ let returningFromEdit = false;
       feedback(message);
       return true;
     } catch (err) {
-      feedback(err.message, true);
+      feedback(err.key || 'writeFailed', true);
       return false;
     } finally {
       saving = saveButton.disabled = false;
@@ -2886,12 +3409,12 @@ let returningFromEdit = false;
   window.toggleDrawer = force => {
     displayDrawer(force);
     setOverlayFocus();
-    (drawer.inert ? notesButton : $('md-copy').disabled ? drawer.querySelector('[aria-label="关闭"]') : $('md-copy'))
+    (drawer.inert ? notesButton : $('md-copy').disabled ? drawer.querySelector('[data-i18n-aria-label="close"]') : $('md-copy'))
       .focus({preventScroll:true});
   };
   for (const [name, handler] of Object.entries({openComposer: newDraft, editNote: editDraft})) {
     window[name] = (...args) => {
-      if (!version || saving) return feedback('批注尚未就绪，请稍后重试',true);
+      if (!version || saving) return feedback('notReady',true);
       focusBefore = document.activeElement;
       handler(...args);
       setOverlayFocus();
@@ -2906,12 +3429,12 @@ let returningFromEdit = false;
   window.submitNote = async () => {
     if (modal.style.display !== 'flex' || saving) return;
     const comment = $('note-input').value.trim();
-    if (!comment) return feedback('请先填写批注内容',true);
+    if (!comment) return feedback('required',true);
     const m = META[activePid];
     const fields = {comment, tag:selectedTag, updated_at:stamp()};
     let next;
     if (editingId) {
-      if (!ANNOTATIONS.some(a => a.id === editingId)) return feedback('原批注已被删除，请保留草稿',true);
+      if (!ANNOTATIONS.some(a => a.id === editingId)) return feedback('removed',true);
       next = ANNOTATIONS.map(a => a.id === editingId ? {...a,...fields} : a);
     } else {
       next = [...ANNOTATIONS, {
@@ -2922,7 +3445,7 @@ let returningFromEdit = false;
         ...fields
       }];
     }
-    if (await commit(next,'批注已保存')) window.closeComposer();
+    if (await commit(next,'saved')) window.closeComposer();
   };
 
   document.addEventListener('keydown', e => {
@@ -2956,15 +3479,15 @@ let returningFromEdit = false;
   displayMode(mode);
   displayChanges(only);
   updateView();
-  const notesReady = readNotes().catch(err => feedback(err.message,true));
+  const notesReady = readNotes().catch(err => feedback(err.key || 'readFailed',true));
   requestAnimationFrame(() => restoreDocumentPosition(true));
   window.addEventListener('hashchange', () => restoreDocumentPosition(false));
 })();
 """
 
 
-MD_TAGS = ("意见/建议", "改回原版", "写法不顺", "逻辑存疑", "太啰嗦/删减", "需要补充")
-EN_TAGS = ("表达/用词", "技术严谨", "精简/篇幅", "逻辑存疑", "需补充", "回退原句")
+MD_TAGS = ("tag.general", "tag.revert", "tag.style", "tag.logic", "tag.shorten", "tag.expand")
+EN_TAGS = ("tag.wording", "tag.rigor", "tag.length", "tag.logic", "tag.more", "tag.restore")
 
 
 def version_label(version):
@@ -3042,7 +3565,7 @@ def latex_section(section, base, target, labels, metadata):
                              part=block["kind"], base_version=base, target_version=target,
                              raw_new=src["right"][:320], raw_old=src["left"][:320],
                              edit=edit_anchor(block["spans"]["right"], block["raw"]["right"], target_etag))
-        trigger = (f'<button class="note-trigger tone-pressable" title="添加批注" '
+        trigger = (f'<button class="note-trigger tone-pressable" data-i18n-title="addNote" data-i18n-aria-label="addNote" '
                    f'onclick="openComposer(\'{pid}\', \'\')">{ICON_MSG}</button>')
         left, right, both, new = source_diff(src["left"], src["right"])
         cells = []
@@ -3108,9 +3631,6 @@ EN_STYLE = r"""
 .en-review .latex-raw code { font:13px/1.75 var(--tone-font-mono); }
 .en-review:not(.en-raw) .latex-raw, .en-raw :is(.latex-rendered,.md-table-tools) { display:none; }
 .en-review :is(.diff-ins,.diff-del) { box-decoration-break:clone; }
-@media (min-width:1320px) {
-  .en-review .topbar, .en-review .topbar > .tb-group { flex-wrap:nowrap; }
-}
 @media (max-width:1460px) {
   .en-review .topbar :is(.tone-btn,.tone-seg-item) { padding-inline:6px; font-size:12.5px; }
   .en-review .topbar .tb-group { gap:4px; }
@@ -3120,15 +3640,18 @@ EN_STYLE = r"""
 """
 
 
-def render_en_html(query):
+def render_en_html(query, accept_language=""):
     versions = latex_versions()
     base, target = latex_pair(versions, query)
     diff = latex_diff.build_en_section_diff(WORKSPACE, PAPER_DIR, base, target, MAIN_TEX)
     labels = {v["id"]: version_label(v) for v in versions}
-    return render_html(base, target, list(labels), diff, labels)
+    defaults = {v["id"]: v["default_label"] for v in versions if v.get("default_label")}
+    return render_html(base, target, list(labels), diff, labels, query=query, accept_language=accept_language,
+                       default_labels=defaults)
 
 
-def render_html(base_v, target_v, all_vs, diff=None, labels=None, sources=None):
+def render_html(base_v, target_v, all_vs, diff=None, labels=None, sources=None, *,
+                query=None, accept_language="", default_labels=None):
     cfg = load_config(WORKSPACE)
     doc_title = cfg.get("title", "Paper Review Studio")
     dir_label = cfg.get("source_dir_label", "")
@@ -3137,20 +3660,55 @@ def render_html(base_v, target_v, all_vs, diff=None, labels=None, sources=None):
     tabs = tab_labels(cfg)
     switcher = studio_switch(route, tabs)
     tags = EN_TAGS if latex else MD_TAGS
-    chips = "".join(f'<button type="button" class="tag-chip tone-pressable" data-tag="{t}">{t}</button>'
+    chips = "".join(f'<button type="button" class="tag-chip tone-pressable" data-tag="{t}" data-i18n="{t}"></button>'
                     for t in tags)
     vlabels = labels if latex else cfg.get("version_labels", {})
     if sources is None:
         sources = source_files("section" if latex else "chapter", cfg)
     editable = [uid for uid, (_, path) in sources.items() if writable(path)]
-    if not latex:
-        vlabels = {**vlabels, "live": "live (当前工作稿)"}
+    # Bind generated defaults by provenance, never by matching arbitrary manuscript text.
+    # If someone renamed a generated version after creation, respect that override.
+    if latex:
+        kinds = {"initial": "firstTexSnapshot", "snapshot": "texSnapshot"}
+        generated = {v: kinds[k] for v, k in (default_labels or {}).items() if k in kinds}
+    else:
+        generated = {v: "mdSnapshot" for v in cfg.get("default_version_labels", [])}
+    generated = {v: key for v, key in generated.items()
+                 if vlabels.get(v) == ui_i18n.translate("en", key, version=v)}
+    custom_live = cfg.get("version_labels", {}).get("live")
+    if custom_live:
+        vlabels = {**vlabels, "live": custom_live}
+    else:
+        generated["live"] = "liveDraft"
+
+    def version_text(version):
+        return '<span data-i18n="live"></span>' if version == "live" else html.escape(version)
+
+    def version_binding(version):
+        if version not in generated:
+            return ""
+        args = html.escape(json.dumps({"version": version}))
+        return f' data-i18n="{generated[version]}" data-i18n-args="{args}"'
+
+    def display_label(version):
+        binding = version_binding(version)
+        return f"<span{binding}></span>" if binding else html.escape(vlabel(version, vlabels))
+
+    def options(selected):
+        result = []
+        for version in all_vs:
+            active = " selected" if version == selected else ""
+            binding = version_binding(version)
+            text = "" if binding else html.escape(vlabel(version, vlabels))
+            result.append(f'<option value="{version}"{active}{binding}>{text}</option>')
+        return "".join(result)
+
     edit_config = dict(files=editable, rebuild=latex and can_rebuild(),
                        next_version=next_md_version(all_vs) if not latex and editable else None)
     meta_map, nav_items, sec_html = {}, [], []
     chapters = []
     if latex:
-        escaped = {key: html.escape(label) for key, label in vlabels.items()}
+        escaped = {key: display_label(key) for key in vlabels}
         sum_add, sum_del, sum_ch_changed = diff["added"], diff["deleted"], 0
         for section in diff["sections"]:
             nav, body, changed = latex_section(section, base_v, target_v, escaped, meta_map)
@@ -3167,37 +3725,30 @@ def render_html(base_v, target_v, all_vs, diff=None, labels=None, sources=None):
         sum_del = sum(c["deleted"] for c in chapters)
         sum_ch_changed = sum(c["added"] > 0 or c["deleted"] > 0 for c in chapters)
 
-    base_opts = "".join(
-        f'<option value="{v}" {"selected" if v == base_v else ""}>{html.escape(vlabel(v, vlabels))}</option>'
-        for v in all_vs
-    )
-    target_opts = "".join(
-        f'<option value="{v}" {"selected" if v == target_v else ""}>{html.escape(vlabel(v, vlabels))}</option>'
-        for v in all_vs
-    )
+    base_opts, target_opts = options(base_v), options(target_v)
 
     quick_pairs = []
     for i in range(len(all_vs) - 1):
         a, b = all_vs[i], all_vs[i + 1]
         act = 'data-active="true"' if (base_v == a and target_v == b) else ""
         quick_pairs.append(
-            f'<a class="tone-seg-item tone-pressable" {act} href="{route}?base={a}&target={b}">{a} → {b}</a>'
+            f'<a class="tone-seg-item tone-pressable" {act} href="{route}?base={a}&target={b}">{version_text(a)} → {version_text(b)}</a>'
         )
     if len(all_vs) >= 3:
         a, b = all_vs[0], all_vs[-1]
         act = 'data-active="true"' if (base_v == a and target_v == b) else ""
         quick_pairs.append(
-            f'<a class="tone-seg-item tone-pressable" {act} href="{route}?base={a}&target={b}">{a} → {b} 全量</a>'
+            f'<a class="tone-seg-item tone-pressable" {act} href="{route}?base={a}&target={b}">{version_text(a)} → {version_text(b)} <span data-i18n="full"></span></a>'
         )
 
     for ch in chapters:
         fid = ch["fid"]
         if ch["is_new"]:
             stat_html = f'<span class="stat-delta stat-add tone-tabular">+{ch["added"]}</span>'
-            hdr_stat = f'<span class="meta-chip">新增</span><span class="stat-delta stat-add tone-tabular">+{ch["added"]}</span>'
+            hdr_stat = f'<span class="meta-chip" data-i18n="new"></span><span class="stat-delta stat-add tone-tabular">+{ch["added"]}</span>'
         elif ch["added"] == 0 and ch["deleted"] == 0:
             stat_html = '<span class="stat-muted">—</span>'
-            hdr_stat = '<span class="stat-muted">无改动</span>'
+            hdr_stat = '<span class="stat-muted" data-i18n="unchanged"></span>'
         else:
             parts = []
             if ch["added"] > 0:
@@ -3238,7 +3789,7 @@ def render_html(base_v, target_v, all_vs, diff=None, labels=None, sources=None):
                 f'<div class="block-wrap" data-pid="{pid}" data-kind="{kind}">'
                 f'  <div class="para kind-{kind} {role_cls}" data-pid="{pid}">'
                 f'    <div class="para-body">{b["inline"]}</div>'
-                f'    <button class="note-trigger tone-pressable" type="button" onclick="openComposer(\'{pid}\', \'\')" title="添加批注">{ICON_PLUS}<span>批注</span></button>'
+                f'    <button class="note-trigger tone-pressable" type="button" onclick="openComposer(\'{pid}\', \'\')" data-i18n-title="addNote" data-i18n-aria-label="addNote">{ICON_PLUS}<span data-i18n="note"></span></button>'
                 f'  </div>'
                 f'</div>'
             )
@@ -3252,7 +3803,7 @@ def render_html(base_v, target_v, all_vs, diff=None, labels=None, sources=None):
                     f'  <td colspan="2" class="cell-eq cell-table-full">'
                     f'    <div class="sbs-cell">'
                     f'      <div class="sbs-text">{b["right"]}</div>'
-                    f'      <button class="note-trigger tone-pressable" type="button" onclick="openComposer(\'{pid}\', \'\')" title="添加批注">{ICON_PLUS}<span>批注</span></button>'
+                    f'      <button class="note-trigger tone-pressable" type="button" onclick="openComposer(\'{pid}\', \'\')" data-i18n-title="addNote" data-i18n-aria-label="addNote">{ICON_PLUS}<span data-i18n="note"></span></button>'
                     f'    </div>'
                     f'  </td>'
                     f'</tr>'
@@ -3264,7 +3815,7 @@ def render_html(base_v, target_v, all_vs, diff=None, labels=None, sources=None):
                     f'  <td class="{r_cls}">'
                     f'    <div class="sbs-cell">'
                     f'      <div class="sbs-text">{b["right"]}</div>'
-                    f'      <button class="note-trigger tone-pressable" type="button" onclick="openComposer(\'{pid}\', \'\')" title="添加批注">{ICON_PLUS}<span>批注</span></button>'
+                    f'      <button class="note-trigger tone-pressable" type="button" onclick="openComposer(\'{pid}\', \'\')" data-i18n-title="addNote" data-i18n-aria-label="addNote">{ICON_PLUS}<span data-i18n="note"></span></button>'
                     f'    </div>'
                     f'  </td>'
                     f'</tr>'
@@ -3275,7 +3826,7 @@ def render_html(base_v, target_v, all_vs, diff=None, labels=None, sources=None):
                     f'<div class="block-wrap" data-pid="{pid}" data-kind="{kind}">'
                     f'  <div class="para clean-para {role_cls}" data-pid="{pid}">'
                     f'    <div class="para-body">{b["clean"]}</div>'
-                    f'    <button class="note-trigger tone-pressable" type="button" onclick="openComposer(\'{pid}\', \'\')" title="添加批注">{ICON_PLUS}<span>批注</span></button>'
+                    f'    <button class="note-trigger tone-pressable" type="button" onclick="openComposer(\'{pid}\', \'\')" data-i18n-title="addNote" data-i18n-aria-label="addNote">{ICON_PLUS}<span data-i18n="note"></span></button>'
                     f'  </div>'
                     f'</div>'
                 )
@@ -3294,8 +3845,8 @@ def render_html(base_v, target_v, all_vs, diff=None, labels=None, sources=None):
             <table class="sbs">
               <thead>
                 <tr>
-                  <th>{html.escape(vlabel(base_v, vlabels))}</th>
-                  <th>{html.escape(vlabel(target_v, vlabels))}</th>
+                  <th>{display_label(base_v)}</th>
+                  <th>{display_label(target_v)}</th>
                 </tr>
               </thead>
               <tbody>{"".join(sbs_parts)}</tbody>
@@ -3308,7 +3859,7 @@ def render_html(base_v, target_v, all_vs, diff=None, labels=None, sources=None):
 
     edit_json = json.dumps(edit_config, ensure_ascii=False).replace("<", r"\u003c")
     meta_json = json.dumps(meta_map, ensure_ascii=False).replace("<", r"\u003c")
-    return f'''<!DOCTYPE html>
+    page = f'''<!DOCTYPE html>
 <html lang="zh-CN" data-tone-mode="light" data-tone-accent="obsidian">
 <head>
 <meta charset="utf-8">
@@ -4202,13 +4753,13 @@ kbd {{
       {TONE_EMBLEM}
       <div>
         <div class="sb-brand-title">{html.escape(doc_title)}</div>
-        <div class="sb-brand-ver">{base_v} → {target_v}</div>
+        <div class="sb-brand-ver">{version_text(base_v)} → {version_text(target_v)}</div>
       </div>
     </div>
 
     {switcher}
     <div class="sb-summary tone-tabular">
-      <span><span class="sb-summary-val">{sum_ch_changed}</span> 章变动</span>
+      <span><span class="sb-summary-val">{sum_ch_changed}</span> <span data-i18n="{'sections' if latex else 'chapters'}"></span></span>
       <span class="stat-add">+{sum_add}</span>
       <span class="stat-del">−{sum_del}</span>
     </div>
@@ -4218,13 +4769,14 @@ kbd {{
     </nav>
 
     <div class="sb-footer">
-      <div class="accent-dots" role="group" aria-label="主题色">
-        <button class="accent-dot" data-accent="obsidian" onclick="setAccent('obsidian')" title="墨黑 Obsidian"><span style="background:#1a1a17"></span></button>
-        <button class="accent-dot" data-accent="terracotta" onclick="setAccent('terracotta')" title="陶土 Terracotta"><span style="background:#cc3a1d"></span></button>
-        <button class="accent-dot" data-accent="cobalt" onclick="setAccent('cobalt')" title="钴蓝 Cobalt"><span style="background:#0070cc"></span></button>
-        <button class="accent-dot" data-accent="forest" onclick="setAccent('forest')" title="松林 Forest"><span style="background:#1a7e64"></span></button>
+      <div class="accent-dots" role="group" data-i18n-aria-label="accent">
+        <button class="accent-dot" data-accent="obsidian" onclick="setAccent('obsidian')" data-i18n-title="obsidian"><span style="background:#1a1a17"></span></button>
+        <button class="accent-dot" data-accent="terracotta" onclick="setAccent('terracotta')" data-i18n-title="terracotta"><span style="background:#cc3a1d"></span></button>
+        <button class="accent-dot" data-accent="cobalt" onclick="setAccent('cobalt')" data-i18n-title="cobalt"><span style="background:#0070cc"></span></button>
+        <button class="accent-dot" data-accent="forest" onclick="setAccent('forest')" data-i18n-title="forest"><span style="background:#1a7e64"></span></button>
       </div>
-      <button class="tone-btn tone-pressable" data-variant="ghost" data-size="icon" id="mode-toggle" onclick="toggleTheme()" title="切换亮/暗色">
+      {ui_i18n.BUTTON}
+      <button class="tone-btn tone-pressable" data-variant="ghost" data-size="icon" id="mode-toggle" onclick="toggleTheme()" data-i18n-title="theme" data-i18n-aria-label="theme">
         <span id="icon-theme">{ICON_MOON}</span>
       </button>
     </div>
@@ -4233,31 +4785,31 @@ kbd {{
   <div class="main-col">
     <header class="topbar tone-glass-bar">
       <div class="tb-group">
-        <div class="tone-seg" role="navigation" aria-label="快捷版本对">
+        <div class="tone-seg" role="navigation" data-i18n-aria-label="pairs">
           {"".join(quick_pairs)}
         </div>
         <span class="tb-divider"></span>
-        <select id="sel-base" class="tone-field vsel" onchange="goCompare()" aria-label="基准版本">{base_opts}</select>
+        <select id="sel-base" class="tone-field vsel" onchange="goCompare()" data-i18n-aria-label="baseVersion">{base_opts}</select>
         <span class="arrow-sep">{ICON_ARROW}</span>
-        <select id="sel-target" class="tone-field vsel" onchange="goCompare()" aria-label="目标版本">{target_opts}</select>
+        <select id="sel-target" class="tone-field vsel" onchange="goCompare()" data-i18n-aria-label="targetVersion">{target_opts}</select>
       </div>
 
       <div class="tb-group">
-        <div class="tone-seg" role="tablist" aria-label="阅读模式">
-          <button class="tone-seg-item tone-pressable" type="button" id="btn-sbs" onclick="setMode('sbs')">并排对照</button>
-          <button class="tone-seg-item tone-pressable" type="button" id="btn-inline" onclick="setMode('inline')">行内修订</button>
-          <button class="tone-seg-item tone-pressable" type="button" id="btn-clean" onclick="setMode('clean')">{"纯净版" if latex else "纯净 " + target_v}</button>
+        <div class="tone-seg" role="tablist" data-i18n-aria-label="readMode">
+          <button class="tone-seg-item tone-pressable" type="button" id="btn-sbs" onclick="setMode('sbs')" data-i18n="side"></button>
+          <button class="tone-seg-item tone-pressable" type="button" id="btn-inline" onclick="setMode('inline')" data-i18n="inline"></button>
+          <button class="tone-seg-item tone-pressable" type="button" id="btn-clean" onclick="setMode('clean')"><span data-i18n="clean"></span>{"" if latex else " " + version_text(target_v)}</button>
         </div>
         <span class="tb-divider"></span>
         <label class="tone-switch-wrap">
-          <button type="button" role="switch" aria-checked="false" id="sw-changes" class="tone-switch" onclick="toggleOnlyChanges()">
+          <button type="button" role="switch" aria-checked="false" id="sw-changes" data-i18n-aria-label="changesOnly" class="tone-switch" onclick="toggleOnlyChanges()">
             <span class="tone-switch-thumb"></span>
           </button>
-          <span>仅看改动</span>
+          <span data-i18n="changesOnly"></span>
         </label>
         <button class="tone-btn tone-pressable" type="button" data-variant="secondary" onclick="toggleDrawer()">
           {ICON_MSG}
-          <span>批注</span>
+          <span data-i18n="notes"></span>
           <span class="tone-tabular" id="total-cnt">0</span>
         </button>
       </div>
@@ -4267,44 +4819,44 @@ kbd {{
       <main class="content-well" id="content-well">
         {"".join(sec_html)}
       </main>
-      <aside class="margin-rail empty" id="margin-rail" aria-label="右侧边栏批注"></aside>
+      <aside class="margin-rail empty" id="margin-rail" data-i18n-aria-label="margin"></aside>
     </div>
   </div>
 </div>
 
-<div id="sel-bubble" class="tone-glass-floating"><button class="sel-action">{ICON_MSG}批注选中</button></div>
+<div id="sel-bubble" class="tone-glass-floating"><button class="sel-action">{ICON_MSG}<span data-i18n="selection"></span></button></div>
 
 <div id="modal-bg" class="modal-scrim" onclick="if(event.target===this) closeComposer()">
   <div class="modal-panel tone-glass-floating" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div class="modal-hdr">
-      <h3 id="modal-title">添加批注</h3>
-      <button class="tone-btn tone-pressable" type="button" data-variant="ghost" data-size="icon" onclick="closeComposer()" aria-label="关闭">{ICON_CLOSE}</button>
+      <h3 id="modal-title" data-i18n="addNote"></h3>
+      <button class="tone-btn tone-pressable" type="button" data-variant="ghost" data-size="icon" onclick="closeComposer()" data-i18n-aria-label="close">{ICON_CLOSE}</button>
     </div>
     <div id="modal-quote" class="annot-quote" style="display:none;"></div>
     <div class="tag-row" id="tag-row">
       {chips}
     </div>
-    <textarea id="note-input" class="tone-field" placeholder="写下修改意见或批注..."></textarea>
+    <textarea id="note-input" class="tone-field" data-i18n-placeholder="noteHint" data-i18n-aria-label="noteHint"></textarea>
     <div class="modal-foot">
-      <span class="kbd-hint"><kbd>⌘</kbd><kbd>↵</kbd><span>保存</span></span>
+      <span class="kbd-hint"><kbd>⌘</kbd><kbd>↵</kbd><span data-i18n="save"></span></span>
       <div class="tb-group">
-        <button class="tone-btn tone-pressable" type="button" data-variant="secondary" onclick="closeComposer()">取消</button>
-        <button class="tone-btn tone-pressable" type="button" data-variant="primary" onclick="submitNote()">保存批注</button>
+        <button class="tone-btn tone-pressable" type="button" data-variant="secondary" onclick="closeComposer()" data-i18n="cancel"></button>
+        <button class="tone-btn tone-pressable" type="button" data-variant="primary" onclick="submitNote()" data-i18n="saveNote"></button>
       </div>
     </div>
   </div>
 </div>
 
 <div id="drawer-scrim" class="drawer-scrim" onclick="toggleDrawer(false)"></div>
-<aside id="drawer" class="drawer tone-glass-floating" aria-label="批注列表">
+<aside id="drawer" class="drawer tone-glass-floating" data-i18n-aria-label="noteList">
   <div class="drawer-hdr">
-    <span class="drawer-title">批注列表</span>
-    <button class="tone-btn tone-pressable" type="button" data-variant="ghost" data-size="icon" onclick="toggleDrawer(false)" aria-label="关闭">{ICON_CLOSE}</button>
+    <span class="drawer-title" data-i18n="noteList"></span>
+    <button class="tone-btn tone-pressable" type="button" data-variant="ghost" data-size="icon" onclick="toggleDrawer(false)" data-i18n-aria-label="close">{ICON_CLOSE}</button>
   </div>
   <div id="drawer-body" class="drawer-body tone-scrollbar"></div>
 </aside>
 
-<div id="toast" class="toast tone-glass-floating">{ICON_CHECK}<span id="toast-msg">已保存</span></div>
+<div id="toast" class="toast tone-glass-floating">{ICON_CHECK}<span id="toast-msg"></span></div>
 
 {EDIT_TEMPLATE}
 <script>
@@ -4321,7 +4873,10 @@ function preferredMode() {{
 }}
 const CHANGES_KEY = isLatex ? 'prs_en_only_changes' : 'prs_only_changes';
 const NOTES_URL = isLatex ? '/api/en-annotations' : '/api/annotations';
-const DEFAULT_TAG = document.querySelector('.tag-chip').dataset.tag;
+const tagKeys = [...document.querySelectorAll('.tag-chip')].map(el => el.dataset.tag);
+const DEFAULT_TAG = tagKeys[0];
+// Preserve legacy tag values on disk. Localize only the built-in choices.
+const tagKey = value => tagKeys.find(key => value === key || value === UI.t(key, {{}}, 'zh'));
 const ICON_SUN = `{ICON_SUN}`;
 const ICON_MOON = `{ICON_MOON}`;
 const ICON_MSG = `{ICON_MSG}`;
@@ -4334,7 +4889,7 @@ let toastTimer = null;
 
 function showToast(msg) {{
   const t = document.getElementById('toast');
-  document.getElementById('toast-msg').textContent = msg;
+  document.getElementById('toast-msg').replaceChildren(msg);
   t.classList.add('show');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.remove('show'), 2000);
@@ -4367,7 +4922,10 @@ function setAccent(a) {{
 function goCompare() {{
   const b = document.getElementById('sel-base').value;
   const t = document.getElementById('sel-target').value;
-  window.location.href = `{route}?base=${{encodeURIComponent(b)}}&target=${{encodeURIComponent(t)}}`;
+  const params = new URLSearchParams(location.search);
+  params.set('base', b);
+  params.set('target', t);
+  window.location.href = '{route}?' + params;
 }}
 
 function displayMode(mode) {{
@@ -4392,7 +4950,7 @@ function displayChanges(force) {{
 }}
 
 function getVisibleAnchor(pid) {{
-  const mode = preferredMode();
+  const mode = document.body.dataset.mdMode || preferredMode();
   const viewCls = mode === 'sbs' ? '.view-sbs' : (mode === 'inline' ? '.view-inline' : '.view-clean');
   const el = document.querySelector(`${{viewCls}} [data-pid="${{pid}}"]`);
   if (el && el.offsetParent !== null) return el;
@@ -4448,7 +5006,7 @@ function newDraft(pid, quote) {{
   activeQuote = quote || '';
   editingId = null;
   const m = META[pid] || {{}};
-  document.getElementById('modal-title').textContent = `添加批注 · ${{m.chapter_title || pid}}`;
+  UI.set(document.getElementById('modal-title'), 'addAt', {{title:m.chapter_title || pid}});
   const qEl = document.getElementById('modal-quote');
   if (activeQuote) {{ qEl.textContent = '“' + activeQuote + '”'; qEl.style.display = 'block'; }}
   else {{ qEl.style.display = 'none'; }}
@@ -4464,7 +5022,7 @@ function editDraft(id) {{
   activePid = a.pid;
   activeQuote = a.selected_quote || '';
   editingId = id;
-  document.getElementById('modal-title').textContent = `编辑批注 · ${{a.chapter_title}}`;
+  UI.set(document.getElementById('modal-title'), 'editAt', {{title:a.chapter_title}});
   const qEl = document.getElementById('modal-quote');
   if (activeQuote) {{ qEl.textContent = '“' + activeQuote + '”'; qEl.style.display = 'block'; }}
   else {{ qEl.style.display = 'none'; }}
@@ -4476,7 +5034,7 @@ function editDraft(id) {{
 
 function setTag(t) {{
   selectedTag = t;
-  document.querySelectorAll('.tag-chip').forEach(p => p.setAttribute('data-active', p.dataset.tag === t ? 'true' : 'false'));
+  document.querySelectorAll('.tag-chip').forEach(p => p.setAttribute('data-active', p.dataset.tag === tagKey(t) ? 'true' : 'false'));
 }}
 document.querySelectorAll('.tag-chip').forEach(p => p.addEventListener('click', () => setTag(p.dataset.tag)));
 
@@ -4502,7 +5060,7 @@ document.addEventListener('keydown', e => {{
 const bubble = document.getElementById('sel-bubble');
 let pendingSel = null;
 function readSelection() {{
-  if (document.getElementById('modal-bg').style.display === 'flex') return;
+  if (document.getElementById('modal-bg').style.display === 'flex' || document.querySelector('.edit-panel')) return;
   const sel = window.getSelection();
   const txt = sel ? sel.toString().trim() : '';
   if (txt.length >= 2) {{
@@ -4559,7 +5117,7 @@ if (typeof ResizeObserver !== 'undefined') {{
 syncThemeUI();
 {SNAPSHOT_CLIENT if latex else ""}
 {MD_CLIENT}
-{EDIT_LINES}
+{EDIT_SURFACES}
 {EDIT_CLIENT}
 mobileControls(false, {json.dumps(not latex and has_source())});
 {THEME_SYNC}
@@ -4567,15 +5125,19 @@ mobileControls(false, {json.dumps(not latex and has_source())});
 </script>
 </body>
 </html>'''
+    return ui_i18n.render(page, cfg, query, accept_language)
 
 
-def render_pdf_html() -> str:
+def render_pdf_html(query=None, accept_language="") -> str:
     cfg = load_config(WORKSPACE)
     doc_title = cfg.get("title", "Paper Review Studio")
     tabs = tab_labels(cfg)
     venue = cfg.get("venue") or ""
     limit = cfg.get("page_limit")
-    hint = f"{venue} 正文上限 {limit} 页 · 总页数含参考文献及附录" if limit else ""
+    hint = ""
+    if limit:
+        args = html.escape(json.dumps(dict(venue=venue, limit=limit)))
+        hint = f'<span data-i18n="pdf.limit" data-i18n-args="{args}"></span>'
     fields = {
         "SYNC": THEME_SYNC + SNAPSHOT_CLIENT + BADGE_CLIENT,
         "SWITCH": studio_switch("/pdf", tabs),
@@ -4586,12 +5148,14 @@ def render_pdf_html() -> str:
         "POSITIONCLIENT": POSITION_CLIENT,
         "TITLE": html.escape(doc_title),
         "VENUE": html.escape(" · ".join(filter(None, [venue, "LaTeX PDF" if has_source() else "PDF"]))),
-        "HINT": html.escape(hint.strip()),
+        "HINT": hint,
+        "LANG": ui_i18n.BUTTON,
         "EMBLEM": TONE_EMBLEM,
         "LIVEBUILD": json.dumps(can_rebuild()),
         "HASSOURCE": json.dumps(has_source()),
     }
-    return re.sub(r"@@([A-Z]+)@@", lambda match: fields[match[1]], PDF_HTML)
+    page = re.sub(r"@@([A-Z]+)@@", lambda match: fields[match[1]], PDF_HTML)
+    return ui_i18n.render(page, cfg, query, accept_language)
 
 
 # Only @@NAME@@ tokens are interpolated. Keep JS regexes, escapes and literals verbatim.
@@ -4866,10 +5430,11 @@ aside.sidebar {
 #pdf-ver { width:120px; }
 #redline-controls select { width:92px; }
 #pdf-status {
+  max-width:calc(100vw - 16px); overflow-wrap:anywhere;
   position:absolute; top:78px; left:50%; transform:translateX(-50%); z-index:24;
   color:var(--tone-ink); background:var(--tone-bg-surface); box-shadow:var(--tone-shadow-popover);
   border:1px solid var(--tone-border); border-radius:99px; padding:10px 18px;
-  font-size:13px; pointer-events:none; white-space:nowrap;
+  font-size:13px; pointer-events:none;
 }
 #pdf-status::before { display:inline-block; content:""; width:10px; height:10px; margin-right:9px;
   border-radius:50%; border:2px solid var(--tone-border-strong); border-top-color:var(--tone-accent);
@@ -4885,8 +5450,15 @@ aside.sidebar {
   .topbar .tb-group { gap:4px; }
   .topbar .tone-btn:not([data-size]), .topbar .tone-seg-item { padding-inline:7px; }
   .topbar .zoom-select { padding-inline:5px; }
+  .topbar #zoom-select { width:118px; }
   #pdf-ver { width:108px; }
   #redline-controls select { width:78px; }
+}
+
+@media (min-width:721px) and (max-width:1400px) {
+  .topbar { flex-wrap:wrap; overflow:visible; }
+  .topbar > .tb-group { margin-left:auto; }
+  .topbar > .tb-group:first-of-type { margin-left:0; }
 }
 
 /* The paper and rail share a scrollport so large zoom levels never cover the rail. */
@@ -5027,7 +5599,7 @@ body.tool-box .annot-layer { pointer-events:auto; touch-action:none; -webkit-tou
   border-color: var(--tone-accent); box-shadow: var(--tone-shadow-popover); z-index: 8;
 }
 .margin-card.resolved { opacity: 0.65; }
-.annot-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }
+.annot-hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }
 .annot-hdr-left { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .annot-num {
   display: inline-flex; align-items: center; justify-content: center; min-width: 19px; height: 19px;
@@ -5166,136 +5738,140 @@ textarea.tone-field:focus { border-color: var(--tone-accent); }
     @@SWITCH@@
 
     <div class="sb-meta">
-      <div class="sb-meta-row"><span>版本</span><span class="sb-meta-val" id="meta-version">—</span></div>
-      <div class="sb-meta-row"><span>总页数</span><span class="sb-meta-val tone-tabular" id="meta-pages">—</span></div>
-      <div class="sb-meta-row"><span>更新时间</span><span class="tone-tabular" id="meta-mtime">—</span></div>
-      <div class="sb-meta-row"><span>批注统计</span><span class="sb-pill tone-tabular" id="meta-annot-pill">0 条待处理</span></div>
-      <div class="sb-hint" id="pdf-hint">@@HINT@@</div>
+      <div class="sb-meta-row"><span data-i18n="pdf.version"></span><span class="sb-meta-val" id="meta-version">—</span></div>
+      <div class="sb-meta-row"><span data-i18n="pdf.pages"></span><span class="sb-meta-val tone-tabular" id="meta-pages">—</span></div>
+      <div class="sb-meta-row"><span data-i18n="pdf.updated"></span><span class="tone-tabular" id="meta-mtime">—</span></div>
+      <div class="sb-meta-row"><span data-i18n="pdf.stats"></span><span class="sb-pill tone-tabular" id="meta-annot-pill" data-i18n="pdf.noneOpen"></span></div>
+      <div class="sb-hint" id="pdf-hint">
+        <span id="clean-hint">@@HINT@@</span>
+        <span id="redline-hint" data-i18n="pdf.redlineHint" hidden></span>
+      </div>
     </div>
 
-    <div class="sb-section-lbl"><span>页面跳转</span><span class="tone-tabular" id="cur-page-lbl">P1</span></div>
+    <div class="sb-section-lbl"><span data-i18n="pdf.jump"></span><span class="tone-tabular" id="cur-page-lbl">—</span></div>
     <nav class="sb-nav" id="sb-nav">
       <div class="page-grid" id="page-grid"></div>
-      <div class="sb-section-lbl" style="padding:4px 4px 6px;"><span>论文章节目录</span></div>
+      <div class="sb-section-lbl" style="padding:4px 4px 6px;"><span data-i18n="pdf.outline"></span></div>
       <div id="outline-list"></div>
     </nav>
 
     <div class="sb-footer">
-      <div class="accent-dots" role="group" aria-label="主题色">
-        <button class="accent-dot" data-accent="obsidian" onclick="setAccent('obsidian')" title="墨黑"><span style="background:#1a1a17"></span></button>
-        <button class="accent-dot" data-accent="terracotta" onclick="setAccent('terracotta')" title="陶土"><span style="background:#cc3a1d"></span></button>
-        <button class="accent-dot" data-accent="cobalt" onclick="setAccent('cobalt')" title="钴蓝"><span style="background:#0070cc"></span></button>
-        <button class="accent-dot" data-accent="forest" onclick="setAccent('forest')" title="松林"><span style="background:#1a7e64"></span></button>
+      <div class="accent-dots" role="group" data-i18n-aria-label="pdf.accent">
+        <button class="accent-dot" data-accent="obsidian" onclick="setAccent('obsidian')" data-i18n-title="pdf.obsidian"><span style="background:#1a1a17"></span></button>
+        <button class="accent-dot" data-accent="terracotta" onclick="setAccent('terracotta')" data-i18n-title="pdf.terracotta"><span style="background:#cc3a1d"></span></button>
+        <button class="accent-dot" data-accent="cobalt" onclick="setAccent('cobalt')" data-i18n-title="pdf.cobalt"><span style="background:#0070cc"></span></button>
+        <button class="accent-dot" data-accent="forest" onclick="setAccent('forest')" data-i18n-title="pdf.forest"><span style="background:#1a7e64"></span></button>
       </div>
-      <button class="tone-btn" data-variant="ghost" data-size="icon" onclick="toggleTheme()" title="切换亮/暗色" id="theme-btn">◐</button>
+      @@LANG@@
+      <button class="tone-btn" data-variant="ghost" data-size="icon" onclick="toggleTheme()" data-i18n-title="pdf.theme" data-i18n-aria-label="pdf.theme" id="theme-btn">◐</button>
     </div>
   </aside>
 
   <div class="main-col">
     <header class="topbar">
       <div class="tb-group">
-        <div class="tone-seg" role="group" aria-label="PDF 模式">
-          <button class="tone-seg-item" id="mode-clean" data-active="true">纯净 PDF</button>
-          <button class="tone-seg-item" id="mode-redline">红线 Diff</button>
+        <div class="tone-seg" role="group" data-i18n-aria-label="pdf.mode">
+          <button class="tone-seg-item" id="mode-clean" data-active="true" data-i18n="pdf.modeClean"></button>
+          <button class="tone-seg-item" id="mode-redline" data-i18n="pdf.modeRedline"></button>
         </div>
         <div class="tb-group" id="clean-controls">
-          <select class="zoom-select" id="pdf-ver" aria-label="PDF 版本"></select>
-          <button class="tone-btn" id="btn-rebuild" disabled>重新编译 LaTeX</button>
-          <button class="tone-btn" id="pdf-snapshot" title="保存最新 LaTeX 稿 (live)" disabled>保存快照</button>
+          <select class="zoom-select" id="pdf-ver" data-i18n-aria-label="pdf.pdfVersion"></select>
+          <button class="tone-btn" id="btn-rebuild" disabled data-i18n="pdf.rebuild"></button>
+          <button class="tone-btn" id="pdf-snapshot" data-i18n-title="pdf.snapshotTitle" disabled data-i18n="pdf.snapshot"></button>
         </div>
         <div class="tb-group" id="redline-controls" hidden>
-          <select class="zoom-select" id="pdf-base" aria-label="基准版本"></select>
+          <select class="zoom-select" id="pdf-base" data-i18n-aria-label="pdf.base"></select>
           <span aria-hidden="true">→</span>
-          <select class="zoom-select" id="pdf-target" aria-label="目标版本"></select>
-          <button class="tone-btn" id="btn-redline" title="强制重新生成红线 PDF">刷新红线</button>
+          <select class="zoom-select" id="pdf-target" data-i18n-aria-label="pdf.target"></select>
+          <button class="tone-btn" id="btn-redline" data-i18n-title="pdf.force" data-i18n="pdf.refresh"></button>
         </div>
       </div>
       <div class="tb-group">
-        <div class="tone-seg" role="group" aria-label="批注工具">
-          <button class="tone-seg-item" type="button" id="tool-text" data-active="true" onclick="setTool('text')">划词批注</button>
-          <button class="tone-seg-item" type="button" id="tool-box" title="也可按住 Shift 拖动，单击可添加标记" data-active="false" onclick="setTool('box')">框选区域</button>
+        <div class="tone-seg" role="group" data-i18n-aria-label="pdf.tools">
+          <button class="tone-seg-item" type="button" id="tool-text" data-active="true" onclick="setTool('text')" data-i18n="pdf.highlight"></button>
+          <button class="tone-seg-item" type="button" id="tool-box" data-i18n-title="pdf.boxHint" data-active="false" onclick="setTool('box')" data-i18n="pdf.box"></button>
         </div>
         <span class="tb-divider"></span>
-        <button class="tone-btn" type="button" data-size="icon" onclick="stepZoom(-0.15)" title="缩小">−</button>
-        <select class="zoom-select tone-tabular" id="zoom-select" aria-label="缩放比例" onchange="setZoom(this.value)">
-          <option value="fit">适配宽度</option>
+        <button class="tone-btn" type="button" data-size="icon" onclick="stepZoom(-0.15)" data-i18n-title="pdf.zoomOut">−</button>
+        <select class="zoom-select tone-tabular" id="zoom-select" data-i18n-aria-label="pdf.zoom" onchange="setZoom(this.value)">
+          <option value="fit" data-i18n="pdf.fit"></option>
           <option value="0.9">90%</option>
           <option value="1.05">105%</option>
           <option value="1.2">120%</option>
           <option value="1.35" selected>135%</option>
           <option value="1.55">155%</option>
           <option value="1.8">180%</option>
-          <option value="1.85" title="栏宽 (185%)">185%</option>
+          <option value="1.85" data-i18n-title="pdf.column" data-i18n="pdf.column"></option>
         </select>
-        <button class="tone-btn" type="button" data-size="icon" onclick="stepZoom(0.15)" title="放大">+</button>
+        <button class="tone-btn" type="button" data-size="icon" onclick="stepZoom(0.15)" data-i18n-title="pdf.zoomIn">+</button>
       </div>
 
       <div class="tb-group">
-        <a class="tone-btn" id="pdf-download" download>下载 PDF</a>
+        <a class="tone-btn" id="pdf-download" download data-i18n="pdf.download"></a>
         <button class="tone-btn" type="button" data-variant="primary" onclick="toggleDrawer()">
-          <span>批注</span>
+          <span data-i18n="pdf.notes"></span>
           <span class="tone-tabular" id="total-cnt">0</span>
         </button>
       </div>
     </header>
 
     <div id="pdf-status" role="status" hidden></div>
-    <div class="stage-scroll" id="scrollport">
+    <div class="stage-scroll" id="scrollport" data-i18n-aria-label="pdf.pan">
     <div class="stage-grid">
       <main class="pdf-column" id="pdf-column">
-        <div class="empty-pdf" id="loading-box">正在加载 PDF…</div>
+        <div class="empty-pdf" id="loading-box" data-i18n="pdf.loading"></div>
       </main>
-      <aside class="margin-rail" id="margin-rail" aria-label="右侧边栏批注"></aside>
+      <aside class="margin-rail" id="margin-rail" data-i18n-aria-label="pdf.rail"></aside>
     </div>
     </div>
   </div>
 </div>
 
-<div id="sel-bubble"><button class="sel-action"><span>+</span>批注选中</button></div>
+<div id="sel-bubble"><button class="sel-action" data-i18n="pdf.selection"></button></div>
 
 <div id="modal-bg" class="modal-scrim" onclick="if(event.target===this) closeComposer()">
   <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div class="modal-hdr">
-      <h3 id="modal-title">添加 PDF 批注</h3>
-      <button class="tone-btn" type="button" data-variant="ghost" data-size="icon" onclick="closeComposer()">✕</button>
+      <h3 id="modal-title" data-i18n="pdf.add"></h3>
+      <button class="tone-btn" type="button" data-variant="ghost" data-size="icon" onclick="closeComposer()" data-i18n-aria-label="pdf.close">✕</button>
     </div>
     <div id="modal-loc" style="font-size:12px; color:var(--tone-ink-faint);"></div>
     <div id="modal-quote" class="annot-quote" style="display:none;"></div>
     <div class="tag-row" id="tag-row">
-      <button type="button" class="tag-chip" data-tag="表达/用词" data-active="true">表达/用词</button>
-      <button type="button" class="tag-chip" data-tag="技术严谨">技术严谨</button>
-      <button type="button" class="tag-chip" data-tag="排版/图表">排版/图表</button>
-      <button type="button" class="tag-chip" data-tag="删减/精简">删减/精简</button>
-      <button type="button" class="tag-chip" data-tag="需补充">需补充</button>
-      <button type="button" class="tag-chip" data-tag="翻译偏差">翻译偏差</button>
+      <button type="button" class="tag-chip" data-tag="pdf.tagWording" data-active="true" data-i18n="pdf.tagWording"></button>
+      <button type="button" class="tag-chip" data-tag="pdf.tagTechnical" data-i18n="pdf.tagTechnical"></button>
+      <button type="button" class="tag-chip" data-tag="pdf.tagLayout" data-i18n="pdf.tagLayout"></button>
+      <button type="button" class="tag-chip" data-tag="pdf.tagShorten" data-i18n="pdf.tagShorten"></button>
+      <button type="button" class="tag-chip" data-tag="pdf.tagExpand" data-i18n="pdf.tagExpand"></button>
+      <button type="button" class="tag-chip" data-tag="pdf.tagTranslation" data-i18n="pdf.tagTranslation"></button>
     </div>
-    <textarea id="note-input" class="tone-field" placeholder="写下修改意见（如：某句换更地道的写法、图 2 标注字太小、Table 3 某列收窄等）..."></textarea>
+    <textarea id="note-input" class="tone-field" data-i18n-placeholder="pdf.comment" data-i18n-aria-label="pdf.comment"></textarea>
     <div class="modal-foot">
-      <span class="kbd-hint">⌘↵ 保存 · Esc 关闭</span>
+      <span class="kbd-hint" data-i18n="pdf.shortcuts"></span>
       <div class="tb-group">
-        <button class="tone-btn" type="button" onclick="closeComposer()">取消</button>
-        <button class="tone-btn" type="button" id="save-note" data-variant="primary" onclick="submitNote()">保存批注</button>
+        <button class="tone-btn" type="button" onclick="closeComposer()" data-i18n="pdf.cancel"></button>
+        <button class="tone-btn" type="button" id="save-note" data-variant="primary" onclick="submitNote()" data-i18n="pdf.save"></button>
       </div>
     </div>
   </div>
 </div>
 
 <div id="drawer-scrim" class="drawer-scrim" onclick="toggleDrawer(false)"></div>
-<aside id="drawer" class="drawer" inert aria-label="PDF 批注列表">
+<aside id="drawer" class="drawer" inert data-i18n-aria-label="pdf.drawer">
   <div class="drawer-hdr">
-    <strong>PDF 批注列表</strong>
+    <strong data-i18n="pdf.drawer"></strong>
     <div class="tb-group">
-      <button class="tone-btn" type="button" onclick="copyAllAnnotations()" title="复制 Markdown 批注汇总">复制 Markdown</button>
-      <button class="tone-btn" type="button" data-variant="ghost" data-size="icon" onclick="toggleDrawer(false)">✕</button>
+      <button class="tone-btn" type="button" onclick="copyAllAnnotations()" data-i18n-title="pdf.copyTitle" data-i18n="pdf.copy"></button>
+      <button class="tone-btn" type="button" data-variant="ghost" data-size="icon" onclick="toggleDrawer(false)" data-i18n-aria-label="pdf.close">✕</button>
     </div>
   </div>
   <div class="drawer-subbar">
     <div class="tone-seg">
-      <button type="button" class="tone-seg-item" data-filter="all" data-active="true" onclick="setFilter('all')">全部</button>
-      <button type="button" class="tone-seg-item" data-filter="open" data-active="false" onclick="setFilter('open')">待处理</button>
-      <button type="button" class="tone-seg-item" data-filter="resolved" data-active="false" onclick="setFilter('resolved')">已解决</button>
+      <button type="button" class="tone-seg-item" data-filter="all" data-active="true" onclick="setFilter('all')" data-i18n="pdf.all"></button>
+      <button type="button" class="tone-seg-item" data-filter="open" data-active="false" onclick="setFilter('open')" data-i18n="pdf.open"></button>
+      <button type="button" class="tone-seg-item" data-filter="resolved" data-active="false" onclick="setFilter('resolved')" data-i18n="pdf.resolved"></button>
     </div>
-    <span class="tone-tabular" style="font-size:12px;color:var(--tone-ink-faint);" id="drawer-count">0 条</span>
+    <span class="tone-tabular" style="font-size:12px;color:var(--tone-ink-faint);" id="drawer-count" data-i18n="pdf.none"></span>
   </div>
   <div id="drawer-body" class="drawer-body"></div>
 </aside>
@@ -5331,9 +5907,13 @@ let PAGE_SECTIONS = {}; // page -> detected section heading
 let viewGeneration = 0;
 let loadedContext = 'live';
 
+function pdfToast(key, args) {
+  showToast(UI.text(key,args));
+}
+
 function showToast(msg) {
-  const t = document.getElementById('toast');
-  t.textContent = msg;
+  const t = $('toast');
+  t.replaceChildren(msg);
   t.classList.add('show');
   clearTimeout(window.__toastTimer);
   window.__toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
@@ -5379,7 +5959,7 @@ window.setTool = (mode) => {
   document.getElementById('tool-text').setAttribute('data-active', mode === 'text' ? 'true' : 'false');
   document.getElementById('tool-box').setAttribute('data-active', mode === 'box' ? 'true' : 'false');
   hideSelBubble();
-  showToast(mode === 'box' ? '已切换：在 PDF 页面上拖拽框选图表/区域批注' : '已切换：在 PDF 正文上划词选中文字批注');
+  pdfToast(mode === 'box' ? 'pdf.boxMode' : 'pdf.textMode');
 };
 
 function computeScale() {
@@ -5460,11 +6040,15 @@ column.addEventListener('pointerup', e => {
   }
 });
 
+function pdfError(key, args = {}) {
+  return Object.assign(new Error(UI.t(key, args)), {key, args});
+}
+
 async function loadAnnotations() {
   const response = await fetch('/api/pdf-annotations');
-  if (!response.ok) throw new Error('无法读取批注');
+  if (!response.ok) throw pdfError('pdf.readError');
   const notes = await response.json();
-  if (!Array.isArray(notes)) throw new Error('批注文件格式错误');
+  if (!Array.isArray(notes)) throw pdfError('pdf.badNotes');
   ANNOTATIONS = notes;
   revision = response.headers.get('ETag');
   renderAllAnnotations();
@@ -5484,16 +6068,16 @@ async function persistAnnotations(next, msg) {
     });
     if (response.status === 412) {
       await loadAnnotations();
-      throw new Error('其他窗口已更新批注，请核对后重试');
+      throw pdfError('pdf.stale');
     }
-    if (!response.ok) throw new Error((await response.json()).error || '写入失败');
+    if (!response.ok) throw pdfError('pdf.saveError');
     revision = response.headers.get('ETag');
     ANNOTATIONS = next;
     renderAllAnnotations();
-    showToast(msg);
+    pdfToast(msg);
     return true;
   } catch (err) {
-    showToast('未保存 · ' + err.message);
+    pdfToast(err.key || 'pdf.saveError');
     return false;
   } finally {
     saving = false;
@@ -5667,14 +6251,30 @@ function attachBoxDrawer(stage, page) {
       x = Math.max(0, Math.min(1 - w, x));
       y = Math.max(0, Math.min(1 - h, y));
       openComposer({ kind: 'box', page, section: PAGE_SECTIONS[page] || '',
-        quote: '', rects: [], box: { x, y, w, h }, tag: '排版/图表' });
+        quote: '', rects: [], box: { x, y, w, h }, tag: 'pdf.tagLayout' });
     }, options);
   }, true);
 }
 
-function contextLabel(context) {
-  return context.replace(/^redline:/, '红线 · ').replace('->', ' → ');
+// Older notes stored the original localized chip label. Keep unrecognized
+// tags verbatim and store a stable key for new tags in either language.
+const tagKeys = [...document.querySelectorAll('#tag-row .tag-chip')].map(b => b.dataset.tag);
+function tagKey(tag) {
+  return tagKeys.find(key => key === tag || UI.t(key, {}, 'zh') === tag);
 }
+
+function versionHtml(version) {
+  return version === 'live' ? UI.html('pdf.live') : escapeHtml(version);
+}
+
+function contextLabel(context, markup = true) {
+  const tr = markup ? UI.html : UI.t;
+  const version = id => id === 'live' ? tr('pdf.live') : markup ? escapeHtml(id) : id;
+  const pair = /^redline:([\w-]+)->([\w-]+)$/.exec(context);
+  return pair ? tr('pdf.redline') + ' · ' + version(pair[1]) + ' → ' + version(pair[2]) : version(context);
+}
+
+const kindLabels = {text:'pdf.textKind', box:'pdf.boxKind', page:'pdf.pageKind'};
 
 function openComposer(draft) {
   if (saving || !revision) return;
@@ -5683,10 +6283,11 @@ function openComposer(draft) {
   document.querySelector('.shell').inert = true;
   $('drawer').inert = true;
   PENDING_DRAFT = draft;
-  document.getElementById('modal-title').textContent = draft.id ? '编辑 PDF 批注' : '添加 PDF 批注';
-  const kindLbl = draft.kind === 'text' ? '划词高亮' : (draft.kind === 'box' ? '区域框选' : '整页批注');
-  const secLbl = draft.section ? ` · ${draft.section}` : '';
-  document.getElementById('modal-loc').textContent = `${contextLabel(draft.pdf_context)} · Page ${draft.page} · ${kindLbl}${secLbl}`;
+  UI.set($('modal-title'), draft.id ? 'pdf.editNote' : 'pdf.add');
+  $('modal-loc').innerHTML = [
+    contextLabel(draft.pdf_context), UI.html('pdf.page', {number:draft.page}),
+    UI.html(kindLabels[draft.kind]), escapeHtml(draft.section)
+  ].filter(Boolean).join(' · ');
   const qEl = document.getElementById('modal-quote');
   if (draft.quote) {
     qEl.textContent = `“${draft.quote}”`;
@@ -5694,7 +6295,7 @@ function openComposer(draft) {
   } else {
     qEl.style.display = 'none';
   }
-  const activeTag = draft.tag || '表达/用词';
+  const activeTag = draft.tag ? tagKey(draft.tag) : tagKeys[0];
   document.querySelectorAll('#tag-row .tag-chip').forEach(b => {
     b.setAttribute('data-active', b.dataset.tag === activeTag ? 'true' : 'false');
   });
@@ -5722,16 +6323,17 @@ window.closeComposer = () => {
 window.submitNote = async () => {
   if (!PENDING_DRAFT) return;
   const comment = document.getElementById('note-input').value.trim();
-  if (!comment) { showToast('请先输入批注内容'); return; }
+  if (!comment) { pdfToast('pdf.required'); return; }
   const activeChip = document.querySelector('#tag-row .tag-chip[data-active="true"]');
-  const tag = activeChip ? activeChip.dataset.tag : '表达/用词';
+  const selected = activeChip?.dataset.tag;
+  const tag = selected && selected !== tagKey(PENDING_DRAFT.tag) ? selected : PENDING_DRAFT.tag || tagKeys[0];
 
   const stamp = nowStr();
   const draft = PENDING_DRAFT;
   const note = { ...draft, tag, comment, updated_at: stamp };
   let next;
   if (draft.id) {
-    if (!ANNOTATIONS.some(a => a.id === draft.id)) return showToast('原批注已删除，请保留草稿');
+    if (!ANNOTATIONS.some(a => a.id === draft.id)) return pdfToast('pdf.deletedElsewhere');
     next = ANNOTATIONS.map(a => a.id === note.id ? {...a, tag, comment, updated_at:stamp} : a);
   } else {
     note.id = 'pdf_' + crypto.randomUUID();
@@ -5739,18 +6341,18 @@ window.submitNote = async () => {
     note.created_at = stamp;
     next = [...ANNOTATIONS, note];
   }
-  if (await persistAnnotations(next, '批注已保存')) closeComposer();
+  if (await persistAnnotations(next, 'pdf.saved')) closeComposer();
 };
 
 function toggleResolve(a) {
   const updated = { ...a, resolved: !a.resolved, updated_at: nowStr() };
   persistAnnotations(ANNOTATIONS.map(item => item === a ? updated : item),
-    updated.resolved ? '已标记为已解决' : '已重新打开');
+    updated.resolved ? 'pdf.marked' : 'pdf.reopened');
 }
 
 function deleteAnnot(a) {
-  if (confirm('删除这条批注？')) {
-    persistAnnotations(ANNOTATIONS.filter(item => item !== a), '批注已删除');
+  if (confirm(UI.t('pdf.confirmDelete'))) {
+    persistAnnotations(ANNOTATIONS.filter(item => item !== a), 'pdf.deleted');
   }
 }
 
@@ -5847,7 +6449,7 @@ function setupMousePan() {
 }
 
 function reveal(target, id) {
-  if (!target) return showToast('原页面已不存在，请核对新版 PDF');
+  if (!target) return pdfToast('pdf.missingPage');
   const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
   if (column.contains(target)) {
     const view = pdfViewport();
@@ -5911,17 +6513,19 @@ window.setFilter = (f) => {
 
 window.copyAllAnnotations = async () => {
   const list = sortedAnnotations();
-  if (!list.length) { showToast('当前暂无批注'); return; }
+  if (!list.length) { pdfToast('pdf.noNotes'); return; }
   const md = list.map((a, i) => {
-    const st = a.resolved ? '[已解决] ' : '';
+    const st = a.resolved ? '[' + UI.t('pdf.resolved') + '] ' : '';
+    const key = tagKey(a.tag);
+    const tag = key ? UI.t(key) : a.tag || '';
     const q = a.quote ? `\n   > ${a.quote}\n` : '';
-    return `${i+1}. ${st}**${a.pdf_context || 'live'} · P${a.page}** [${a.tag || ''}]${a.section ? ' (' + a.section + ')' : ''}${q}\n   ${a.comment || ''}`;
+    return `${i+1}. ${st}**${contextLabel(a.pdf_context || 'live', false)} · ${UI.t('pdf.pageShort', {number:a.page})}** [${tag}]${a.section ? ' (' + a.section + ')' : ''}${q}\n   ${a.comment || ''}`;
   }).join('\n\n');
   try {
     await navigator.clipboard.writeText(md);
-    showToast(`已复制 ${list.length} 条批注 Markdown`);
+    pdfToast('pdf.copied', {count:list.length});
   } catch (e) {
-    showToast('复制失败，请手动查看批注文件');
+    pdfToast('pdf.copyError');
   }
 };
 
@@ -5948,10 +6552,11 @@ function renderAllAnnotations() {
   rail.replaceChildren();
   if (!ordered.some(inCurrentPdf)) {
     rail.innerHTML = `<div class="margin-rail-empty">
-      <strong>在论文上批注</strong>
-      <p>选中正文，点击「批注选中」。</p>
-      <p>按住 <kbd>Shift</kbd> 拖动可框选图表，单击可添加标记。</p>
-      <span>整页意见可写在页眉的「批注本页」里。</span>
+      <strong>${UI.html('pdf.howTo')}</strong>
+      <p>${UI.html('pdf.selectHint')}</p>
+      <p>${UI.html('pdf.boxHint')}</p>
+      <p>${UI.html('pdf.pageHint')}</p>
+      ${UI.html('pdf.pan')}
     </div>`;
     rail.style.minHeight = '';
   }
@@ -5974,7 +6579,7 @@ function renderAllAnnotations() {
   });
   const open = ordered.filter(a => !a.resolved).length;
   $('total-cnt').textContent = open;
-  $('meta-annot-pill').textContent = `${open} 条待处理` + (ordered.length > open ? ` / 共 ${ordered.length}` : '');
+  UI.set($('meta-annot-pill'), ordered.length > open ? 'pdf.counts' : 'pdf.openCount', {open, total:ordered.length});
   $('meta-annot-pill').classList.toggle('warn', open > 0);
   renderDrawer();
   layoutMarginCards();
@@ -6028,35 +6633,36 @@ function annotationCard(a, num, className) {
   const card = document.createElement('article');
   const context = a.pdf_context || 'live';
   const resolved = a.resolved ? ' resolved' : '';
+  const tag = tagKey(a.tag);
   card.className = className + resolved;
   card.dataset.aid = a.id;
   card.tabIndex = 0;
   card.innerHTML = `
-    <span class="pdf-context">${escapeHtml(contextLabel(context))}
-      ${context !== loadedContext ? '<button data-action="origin">查看原版位置</button>' : ''}</span>
+    <span class="pdf-context">${contextLabel(context)}
+      ${context !== loadedContext ? `<button data-action="origin">${UI.html('pdf.origin')}</button>` : ''}</span>
     <div class="annot-hdr">
       <span class="annot-hdr-left">
         <span class="annot-num tone-tabular${resolved}">#${num}</span>
-        <span class="annot-tag">${escapeHtml(a.tag)}</span>
-        <span class="annot-pg tone-tabular">P${a.page}</span>
+        <span class="annot-tag">${tag ? UI.html(tag) : escapeHtml(a.tag)}</span>
+        <span class="annot-pg tone-tabular">${UI.html('pdf.pageShort', {number:a.page})}</span>
       </span>
       <span class="annot-actions">
-        <button class="annot-act-btn" data-action="resolve">${a.resolved ? '重开' : '解决'}</button>
-        <button class="annot-act-btn" data-action="edit">编辑</button>
-        <button class="annot-act-btn del" data-action="delete">删除</button>
+        <button class="annot-act-btn" data-action="resolve">${UI.html(a.resolved ? 'pdf.reopen' : 'pdf.resolve')}</button>
+        <button class="annot-act-btn" data-action="edit">${UI.html('pdf.edit')}</button>
+        <button class="annot-act-btn del" data-action="delete">${UI.html('pdf.delete')}</button>
       </span>
     </div>
     ${a.quote ? `<div class="annot-quote">“${escapeHtml(a.quote)}”</div>` : ''}
     <div class="annot-text">${escapeHtml(a.comment)}</div>
     <div class="annot-foot">
-      <span>${escapeHtml(a.section || ({ text:'划词批注', box:'图表/区域框选', page:'整页批注' })[a.kind])}</span>
+      <span>${a.section ? escapeHtml(a.section) : UI.html(kindLabels[a.kind])}</span>
       <span class="tone-tabular">${escapeHtml(a.updated_at)}</span>
     </div>`;
   card.onmouseenter = () => setActiveAnnot(a.id);
   card.onmouseleave = () => setActiveAnnot(null);
   card.onkeydown = e => { if (e.target === card && e.key === 'Enter') jumpToAnnot(a.id); };
   card.onclick = e => {
-    switch (e.target.dataset.action) {
+    switch (e.target.closest('[data-action]')?.dataset.action) {
       case 'origin': return openOriginal(context, a.id);
       case 'resolve': return toggleResolve(a);
       case 'edit': return openComposer({ ...a });
@@ -6093,9 +6699,9 @@ function renderDrawer() {
       cards.push(annotationCard(a, i + 1, 'drawer-card'));
     }
   });
-  $('drawer-count').textContent = `${cards.length} 条`;
+  UI.set($('drawer-count'), 'pdf.noteCount', {count:cards.length});
   body.replaceChildren(...cards);
-  if (!cards.length) body.textContent = '暂无符合条件的批注';
+  if (!cards.length) body.innerHTML = UI.html('pdf.noMatches');
 }
 
 function buildSidebarNav(numPages) {
@@ -6106,7 +6712,8 @@ function buildSidebarNav(numPages) {
     btn.type = 'button';
     btn.className = 'page-chip tone-tabular' + (p === 1 ? ' active' : '');
     btn.dataset.page = p;
-    btn.textContent = 'P' + p;
+    btn.innerHTML = UI.html('pdf.pageShort', {number:p});
+    UI.attr(btn, 'aria-label', 'pdf.page', {number:p});
     btn.onclick = () => jumpToPage(p);
     grid.appendChild(btn);
   }
@@ -6138,7 +6745,7 @@ async function buildOutline(doc) {
         const title = line.replace(/\s+/g, ' ').trim()
           .replace(/^(\d+(?:\.\d+)*)(?=[A-Z\p{Script=Han}])/u, '$1 ');
         const english = /^(Abstract|[1-9]\d?(?:\.\d+)*\s+[A-Z][A-Za-z\s\-]{3,42}|References|Acknowledgments|Appendix)$/;
-        const bilingual = /^(摘要（Abstract）|[1-9](?:\.\d+)*\s+(?=.*\p{Script=Han}).{1,85})$/u;
+        const bilingual = /^(\u6458\u8981（Abstract）|[1-9](?:\.\d+)*\s+(?=.*\p{Script=Han}).{1,85})$/u;
         if (english.test(title) || (height > 11 && bilingual.test(title))) {
           items.push({ title, page: p, sub: /^\d+\./.test(title) });
         }
@@ -6170,9 +6777,9 @@ async function buildOutline(doc) {
   $('outline-list').innerHTML = items.map(it => `
     <button class="outline-item${it.sub ? ' sub' : ''}" onclick="jumpToPage(${it.page})">
       <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(it.title)}</span>
-      <span class="outline-pg tone-tabular">P${it.page}</span>
+      <span class="outline-pg tone-tabular">${UI.html('pdf.pageShort', {number:it.page})}</span>
     </button>
-  `).join('') || '<div class="sb-hint">未检测到章节标题</div>';
+  `).join('') || `<div class="sb-hint">${UI.html('pdf.noHeadings')}</div>`;
 }
 
 // The persistent anchor follows the top of the page card. Zoom and resize
@@ -6249,7 +6856,9 @@ function updateCurrentPage() {
   const pos = readingPosition();
   if (!pos) return;
   lastPosition = pos;
-  $('cur-page-lbl').textContent = 'P' + pos.page;
+  if ($('cur-page-lbl').textContent !== UI.t('pdf.pageShort', {number:pos.page})) {
+    $('cur-page-lbl').innerHTML = UI.html('pdf.pageShort', {number:pos.page});
+  }
   document.querySelectorAll('.page-chip').forEach(c => c.classList.toggle('active', Number(c.dataset.page) === pos.page));
 }
 
@@ -6336,7 +6945,7 @@ async function paintPage(stage) {
     if (renders.get(stage) !== job) return;
     const error = document.createElement('div');
     error.className = 'page-error';
-    error.textContent = '页面渲染失败 · ' + err.message;
+    UI.set(error, 'pdf.pageError', {error:err.message});
     stage.appendChild(error);
   }
 }
@@ -6358,8 +6967,8 @@ function renderAllPages(anchor = null, restore = false) {
     card.dataset.page = p;
     card.innerHTML = `
       <div class="pdf-page-hdr">
-        <span class="pdf-page-hdr-left tone-tabular">Page ${p} / ${pages.length}</span>
-        <button class="tone-btn" style="height:24px;font-size:11.5px;padding:0 8px;" onclick="openPageNote(${p})">+ 批注本页</button>
+        <span class="pdf-page-hdr-left tone-tabular">${UI.html('pdf.pageNumber', {page:p,total:pages.length})}</span>
+        <button class="tone-btn" style="height:24px;font-size:11.5px;padding:0 8px;" onclick="openPageNote(${p})">${UI.html('pdf.addPage')}</button>
       </div>
       <div class="pdf-page-stage" data-page="${p}"><div class="annot-layer"></div></div>`;
     const stage = card.lastElementChild;
@@ -6407,7 +7016,6 @@ function renderAllPages(anchor = null, restore = false) {
 const ver = $('pdf-ver'), base = $('pdf-base'), target = $('pdf-target');
 const statusBox = $('pdf-status'), rebuild = $('btn-rebuild');
 const canCompile = @@LIVEBUILD@@ && @@HASSOURCE@@;
-const cleanHint = $('pdf-hint').textContent;
 let pdfMode = 'clean', loadNumber = 0, statusTimer, compiling = false;
 
 function syncControls() {
@@ -6421,12 +7029,27 @@ function syncControls() {
   }
   for (const select of [ver, base, target]) select.title = select.selectedOptions[0]?.title || '';
   rebuild.disabled = red || ver.value !== 'live' || !canCompile || compiling;
-  $('pdf-hint').textContent = red ? '蓝色下划线为新增，红色删除线为删减。红线版页数含修订标记。' : cleanHint;
+  $('clean-hint').hidden = red;
+  $('redline-hint').hidden = !red;
+}
+
+function pdfOption(v) {
+  const option = new Option(v.id, v.id);
+  if (v.id === 'live') {
+    UI.set(option, 'pdf.live');
+    UI.attr(option, 'title', 'pdf.live');
+  } else {
+    const key = {initial:'firstTexSnapshot',snapshot:'texSnapshot'}[v.default_label];
+    const args = {version:v.id};
+    if (key && v.label === UI.t(key,args,'en')) UI.attr(option, 'title', key, args);
+    else option.title = v.label || v.id;
+  }
+  return option;
 }
 
 async function initVersions() {
   const query = new URLSearchParams(location.search);
-  let versions = [{id:'live', label:'最新 (live)'}];
+  let versions = [{id:'live'}];
   if (@@HASSOURCE@@) {
     const response = await fetch('/api/en/versions');
     if (!response.ok) throw new Error((await response.json()).error);
@@ -6436,15 +7059,11 @@ async function initVersions() {
   const changed = !query.has('base') && !query.has('target') && versions.at(-1).differs_from_latest;
   const [from, to] = changed ? ids.slice(-2) : ids.length > 2 ? ids.slice(-3, -1) : [ids[0], 'live'];
   for (const select of [ver, base, target]) {
-    for (const v of versions.slice().reverse()) {
-      const option = new Option(v.id === 'live' ? '最新 (live)' : v.id, v.id);
-      option.title = v.label || v.id;
-      select.add(option);
-    }
+    for (const v of versions.slice().reverse()) select.add(pdfOption(v));
   }
   for (const [select, key, fallback] of [[ver,'ver','live'],[base,'base',from],[target,'target',to]]) {
     const value = query.get(key) || fallback;
-    if (!ids.includes(value)) throw new Error('版本不存在 · ' + value);
+    if (!ids.includes(value)) throw pdfError('pdf.versionError', {version:value});
     select.value = value;
     select.onchange = () => loadPdfDocument();
   }
@@ -6463,11 +7082,9 @@ async function initVersions() {
     const saved = await saveSnapshot(e.currentTarget);
     if (!saved) return;
     for (const select of [ver, base, target]) {
-      const option = new Option(saved.id, saved.id);
-      option.title = saved.label;
-      select.add(option, 1);
+      select.add(pdfOption(saved), 1);
     }
-    showToast('已保存 ' + saved.id + (saved.files_sha256['main.pdf'] ? '' : ' · 尚无 PDF'));
+    pdfToast(saved.files_sha256['main.pdf'] ? 'pdf.snapshotSaved' : 'pdf.snapshotNoPdf', {id:saved.id});
     if (current !== loadNumber) return;
     const latest = ver.options[2]?.value || saved.id;
     base.value = latest;
@@ -6485,7 +7102,7 @@ async function openOriginal(context, id) {
   const red = /^redline:([\w-]+)->([\w-]+)$/.exec(context);
   const refs = red ? [[base,red[1]],[target,red[2]]] : [[ver,context]];
   if (refs.some(([select,value]) => ![...select.options].some(o => o.value === value))) {
-    return showToast('找不到原始版本');
+    return pdfToast('pdf.noOriginal');
   }
   toggleDrawer(false);
   for (const [select, value] of refs) select.value = value;
@@ -6493,7 +7110,7 @@ async function openOriginal(context, id) {
   if (await loadPdfDocument(false, id)) jumpToAnnot(id);
 }
 
-function showPdfError(message, log) {
+function showPdfError(key, log) {
   pageObserver?.disconnect();
   pageObserver = lastPosition = null;
   ++viewGeneration;
@@ -6508,7 +7125,7 @@ function showPdfError(message, log) {
   $('meta-pages').textContent = $('meta-mtime').textContent = $('cur-page-lbl').textContent = '—';
   column.innerHTML = '<div class="empty-pdf"><h3></h3></div>';
   const box = column.firstElementChild;
-  box.querySelector('h3').textContent = message;
+  UI.set(box.querySelector('h3'), key);
   if (log) {
     const pre = document.createElement('pre');
     pre.textContent = log;
@@ -6534,14 +7151,17 @@ async function loadPdfDocument(force = false, annotationId = null) {
     restoringPosition = true;
   }
   const hash = switching && pageHash.test(location.hash) ? '' : location.hash;
-  history.replaceState(null, '', '/pdf?' + query + hash);
+  const address = new URLSearchParams(location.search);
+  for (const key of ['mode', 'base', 'target', 'ver']) address.delete(key);
+  for (const [key, value] of query) address.set(key, value);
+  history.replaceState(history.state, '', '/pdf?' + address + hash);
   syncControls();
   $('btn-redline').disabled = red;
   $('pdf-download').removeAttribute('href');
   clearTimeout(statusTimer);
   statusBox.hidden = true;
   statusTimer = setTimeout(() => {
-    statusBox.textContent = red ? '正在用 latexdiff 生成红线 PDF…' : '正在加载 PDF…';
+    UI.set(statusBox, red ? 'pdf.buildingRedline' : 'pdf.loading');
     statusBox.hidden = false;
   }, 160);
   let task;
@@ -6552,17 +7172,17 @@ async function loadPdfDocument(force = false, annotationId = null) {
     }) : await fetch('/api/pdf/meta?' + query);
     const meta = await response.json();
     if (number !== loadNumber) return;
-    $('meta-version').textContent = red ? params.base + ' → ' + params.target : ver.selectedOptions[0].text;
+    $('meta-version').innerHTML = red ? versionHtml(params.base) + ' → ' + versionHtml(params.target) : versionHtml(params.ver);
     if (!response.ok || meta.ok === false) {
-      showPdfError(meta.error || '无法读取 PDF 信息', meta.log);
+      showPdfError('pdf.metaError', [meta.error, meta.log].filter(Boolean).join('\n'));
       return;
     }
     if (!red && !meta.exists) {
-      showPdfError(meta.can_rebuild ? '请点击「重新编译 LaTeX」生成 LaTeX 稿' : '此版本未保存 PDF');
+      showPdfError(meta.can_rebuild ? 'pdf.buildHint' : 'pdf.noPdf');
       return;
     }
     clearTimeout(statusTimer);
-    statusBox.textContent = '正在加载 PDF…';
+    UI.set(statusBox, 'pdf.loading');
     task = pdfjsLib.getDocument({
       url: url + '&t=' + meta.mtime,
       cMapUrl: '/assets/pdfjs/cmaps/', cMapPacked: true,
@@ -6579,19 +7199,19 @@ async function loadPdfDocument(force = false, annotationId = null) {
     loadedContext = context;
     PAGE_SECTIONS = {};
     $('pdf-download').href = url + '&download=1';
-    $('meta-pages').textContent = doc.numPages + ' 页';
-    $('meta-mtime').textContent = meta.mtime_str || new Date(meta.mtime*1000).toLocaleString('zh-CN',{hour12:false});
+    $('meta-pages').textContent = doc.numPages;
+    $('meta-mtime').textContent = meta.mtime_str || new Date(meta.mtime*1000).toLocaleString(UI.lang,{hour12:false});
     buildSidebarNav(doc.numPages);
     renderAllPages(null, (!old || switching) && !annotationId);
     restoringPosition = false;
-    $('outline-list').textContent = '正在读取目录…';
+    $('outline-list').innerHTML = UI.html('pdf.outlineLoading');
     buildOutline(doc).catch(() => {
-      if (doc === PDF_DOC) $('outline-list').textContent = '无法读取目录';
+      if (doc === PDF_DOC) $('outline-list').innerHTML = UI.html('pdf.outlineError');
     });
     if (old) await old.destroy();
     return number === loadNumber;
   } catch (err) {
-    if (number === loadNumber) showPdfError('无法载入 PDF', err.message);
+    if (number === loadNumber) showPdfError('pdf.loadError', err.message);
   } finally {
     if (number === loadNumber) {
       clearTimeout(statusTimer);
@@ -6605,21 +7225,21 @@ async function loadPdfDocument(force = false, annotationId = null) {
 async function rebuildPdf() {
   if (rebuild.disabled) return;
   compiling = rebuild.disabled = true;
-  rebuild.textContent = '编译中…';
+  UI.set(rebuild, 'pdf.building');
   try {
     const r = await fetch('/api/pdf/rebuild', {method:'POST'});
     const res = await r.json();
     if (res.ok) {
-      showToast(`编译成功（${res.meta?.pages || '?'} 页，Overfull: ${res.overfull_hbox}）`);
+      pdfToast('pdf.built', {pages:res.meta?.pages || '?', overfull:res.overfull_hbox});
       if (pdfMode === 'clean' && ver.value === 'live') await loadPdfDocument();
     } else {
-      alert('LaTeX 编译失败：' + (res.error || '') + '\n\n' + (res.log || ''));
+      alert(UI.t('pdf.buildError') + '\n' + (res.error || '') + '\n\n' + (res.log || ''));
     }
   } catch (e) {
-    showToast('编译请求失败：' + e);
+    pdfToast('pdf.buildRequestError', {error:String(e)});
   } finally {
     compiling = false;
-    rebuild.textContent = '重新编译 LaTeX';
+    UI.set(rebuild, 'pdf.rebuild');
     syncControls();
   }
 }
@@ -6657,6 +7277,11 @@ phone.addEventListener('change', resizeView);
 window.addEventListener('resize', resizeView);
 document.fonts.ready.then(layoutMarginCards);
 
+// Keep the PDF canvas, selection, scroll position and open draft intact.
+UI.onChange(() => {
+  syncControls();
+  layoutMarginCards();
+});
 mobileControls(true);
 setupMousePan();
 setZoom(ZOOM_MODE);
@@ -6664,14 +7289,15 @@ try {
   await Promise.all([loadAnnotations(), initVersions()]);
   await loadPdfDocument();
 } catch (err) {
-  column.innerHTML = `<div class="empty-pdf"><h3>审阅工作区加载失败</h3>${escapeHtml(String(err))}</div>`;
+  column.innerHTML = `<div class="empty-pdf"><h3>${UI.html('pdf.workspaceError')}</h3>
+    ${err.key ? UI.html(err.key, err.args) : escapeHtml(String(err))}</div>`;
 }
 </script>
 </body>
 </html>'''
 
 
-def render_pr_html(pr_id=None, unavailable=None):
+def render_pr_html(pr_id=None, unavailable=None, *, query=None, accept_language=""):
     cfg = load_config()
     labels = tab_labels(cfg)
     route = unavailable or "/prs"
@@ -6679,15 +7305,16 @@ def render_pr_html(pr_id=None, unavailable=None):
         "TITLE": html.escape(cfg.get("title") or "Paper Review Studio"),
         "LABEL": labels[TAB_ROUTES[route]], "EMBLEM": TONE_EMBLEM, "SWITCH": studio_switch(route, labels),
         "STYLE": SWITCH_STYLE + PR_STYLE + EDIT_PANEL_STYLE, "SYNC": THEME_SYNC + BADGE_CLIENT,
-        "SUN": ICON_SUN, "MOON": ICON_MOON, "ID": json.dumps(pr_id),
+        "LANG": ui_i18n.BUTTON, "SUN": ICON_SUN, "MOON": ICON_MOON, "ID": json.dumps(pr_id),
         "PDF": html.escape(PDF_PATH.name if PDF_PATH else "main.pdf"),
         "WORKSPACE": hashlib.sha256(os.fsencode(Path(WORKSPACE).resolve())).hexdigest()[:16],
-        "CLIENT": POSITION_CLIENT + EDIT_LINES + PR_CLIENT if not unavailable else "",
-        "EDITOR": EDIT_TEMPLATE if pr_id else "",
-        "CONTENT": ('<section class="box pad">请使用 --paper-dir 指定 LaTeX 稿件，或用 --pdf 打开 PDF。</section>'
-                    if unavailable else '<div class="quiet">加载中…</div>'),
+        "CLIENT": POSITION_CLIENT + EDIT_SURFACES + PR_CLIENT if not unavailable else "",
+        "EDITOR": (EDIT_TEMPLATE + '<button id="sel-bubble" hidden data-i18n="pr.selection"></button>') if pr_id else "",
+        "CONTENT": ('<section class="box pad" data-i18n="pr.unavailable"></section>'
+                    if unavailable else '<div class="quiet" data-i18n="pr.loading"></div>'),
     }
-    return re.sub(r"@@([A-Z]+)@@", lambda match: fields[match[1]], PR_HTML)
+    page = re.sub(r"@@([A-Z]+)@@", lambda match: fields[match[1]], PR_HTML)
+    return ui_i18n.render(page, cfg, query, accept_language)
 
 
 PR_HTML = r'''<!doctype html>
@@ -6711,9 +7338,10 @@ try {
 <body>
 <header class="topbar">
   <div class="row brand">@@EMBLEM@@<strong>@@TITLE@@</strong></div>
-  <button id="drawer" aria-label="文件列表" aria-expanded="false" hidden>☰</button>
+  <button id="drawer" data-i18n-aria-label="pr.drawer" aria-expanded="false" hidden>☰</button>
   @@SWITCH@@
-  <button id="theme" aria-label="切换主题">@@SUN@@@@MOON@@</button>
+  @@LANG@@
+  <button id="theme" data-i18n-aria-label="pr.theme">@@SUN@@@@MOON@@</button>
 </header>
 <main id="app" data-pdf="@@PDF@@" data-workspace="@@WORKSPACE@@">@@CONTENT@@</main>
 <div id="shade" hidden></div>
@@ -6725,7 +7353,7 @@ try {
 <script type="module">
 const id = @@ID@@;
 function syncThemeUI() {
-  document.querySelector('#theme').title = document.documentElement.dataset.toneMode==='dark'?'浅色':'深色';
+  UI.attr(document.querySelector('#theme'),'title',document.documentElement.dataset.toneMode==='dark'?'pr.light':'pr.dark');
 }
 document.querySelector('#theme').onclick = () => {
   const root = document.documentElement;
@@ -6788,7 +7416,7 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:340px; overflow:a
 .topbar { height:var(--bar-height); position:sticky; top:0; z-index:12; background:var(--surface); border-bottom:1px solid var(--edge);
   display:flex; align-items:center; gap:14px; padding:0 clamp(16px,4vw,64px) }
 .topbar .studio-switch { width:min(355px,60vw); margin:0 0 0 auto }
-.topbar button { display:grid; place-items:center; width:36px; height:36px; padding:0 }
+.topbar button:not(.lang-toggle) { display:grid; place-items:center; width:36px; height:36px; padding:0 }
 .brand { min-width:0; flex-wrap:nowrap }
 .brand strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 #drawer { display:none }
@@ -6848,14 +7476,18 @@ main.list { max-width:1080px }
 .edit-panel .edit-note { width:100%; margin:0 0 10px }
 .card .edit-error { scroll-margin-top:180px }
 .edit-foot { justify-content:flex-end }
-.tabs .outdated::after { content:' · 已过期'; color:var(--amber); font-size:11px }
+.tabs .stale { margin-left:5px; color:var(--amber); font-size:11px }
 .card-body { border-top:1px solid var(--edge) }
 .card-body>.notice { margin:10px }
 .anchor { scroll-margin-top:165px }
 .anchor.current { outline:2px solid var(--blue); outline-offset:-2px }
 .block { padding:12px 14px; border-bottom:1px solid var(--edge) }
 .block .line-label { font-size:12px; color:var(--muted); margin-bottom:3px }
-.block button { min-height:28px; color:var(--blue) }
+.block .line-label button { min-height:28px; color:var(--blue) }
+@media (hover:hover) {
+  .block:not(:hover) .edit-trigger:not(:focus-visible) { opacity:0; }
+}
+#sel-bubble { position:fixed; z-index:15; box-shadow:0 2px 10px #0002; color:var(--blue) }
 .split { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:22px }
 .prose { font:16px/1.75 Georgia,"Songti SC",serif; min-width:0; overflow:auto }
 .prose :is(h1,h2,h3,.md-h1,.md-h2,.md-h3) { font:600 1.15em/1.6 system-ui }
@@ -6894,7 +7526,10 @@ dialog input[type=text] { width:100% }
   .brand { display:none }
   .topbar { height:var(--bar-height); gap:6px; padding:0 8px; flex-wrap:nowrap }
   .topbar .studio-switch { flex:1; min-width:0; width:auto }
-  .topbar .studio-switch a { height:36px }
+  .topbar .studio-switch a { height:36px; font-size:11px }
+  .topbar .studio-switch { grid-template-columns:1.6fr 1fr .73fr 1fr; margin:0 }
+  .topbar :is(#drawer,#theme) { width:32px; flex:none }
+  .topbar .lang-toggle { flex:none }
   #drawer { display:grid; font-size:18px }
   main { margin:14px auto; padding:0 10px 55px }
   :is(input:not([type=checkbox],[type=radio]),textarea,select) { font-size:16px }
@@ -6921,12 +7556,14 @@ dialog input[type=text] { width:100% }
   .card-head { padding:7px; gap:4px }
   .card-head [data-do=fold] { flex-basis:65% }
   .card .edit-panel { margin:6px }
-  .card .edit-panel :is(textarea,.edit-mirror) { font-size:16px; max-height:38dvh }
+  .card .edit-panel.full :is(textarea,.edit-mirror) { font-size:16px; max-height:38dvh }
   .card .edit-panel .edit-mirror { max-height:none }
   .card :is(.edit-panel button,.edit-note,.file-edit,.edit-trigger,.resolve-edit) { min-height:44px }
   .card .edit-foot button { flex:auto }
-  .card #edit-build { flex-basis:100% }
-  .tabs .outdated::after { content:' •' }
+  .card .full #edit-build { flex-basis:100% }
+  #sel-bubble { min-height:44px; }
+  .tabs .stale { font-size:0 }
+  .tabs .stale::after { content:'•'; font-size:11px }
   .block { padding:9px }
 }
 """
@@ -6953,7 +7590,7 @@ PR_CLIENT = r"""
 const $ = selector => document.querySelector(selector);
 const all = selector => [...document.querySelectorAll(selector)];
 const app = $('#app'), panel = $('#panel'), phone = matchMedia('(max-width:720px)');
-const initialTitle=document.title;
+const initialTitle=UI.titlePrefix;
 const api = '/api/prs' + (id ? '/' + id : '');
 const positionKey = 'prs_pr_pos:' + app.dataset.workspace + ':' + location.pathname.replace(/\/$/, '');
 const stored = readPosition(positionKey);
@@ -6973,24 +7610,40 @@ const flushPosition = trackReadingPosition(()=>{
 window.addEventListener('beforeunload',flushPosition);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => (
   {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
-const date = value => new Date(value).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'});
-const chip = (text, tone='quiet') => `<span class="chip ${tone}">${esc(text)}</span>`;
-const states = {open:'Open', changes_requested:'Changes Requested', merged:'Merged', closed:'Closed'};
+// Bind only Studio labels. User text is escaped separately, even when it matches a label.
+const label = (key, params) => UI.html('pr.' + key, params);
+const formatDate = value => new Date(value).toLocaleString(UI.lang==='zh'?'zh-CN':'en-US',
+  {dateStyle:'medium',timeStyle:'short'});
+const date = value => `<time datetime="${esc(value)}">${formatDate(value)}</time>`;
+UI.onChange(()=>all('time[datetime]').forEach(el=>el.textContent=formatDate(el.dateTime)));
+const chip = (key,tone='quiet',params) => `<span class="chip ${tone}">${label(key,params)}</span>`;
+const countFiles = count => count===1 ? label('oneFile') : label('fileCount',{count});
 const active = p => ['open','changes_requested'].includes(p.status);
-const status = p => chip(states[p.status], p.status);
-const conflicts = {clean:['Clean','good'], auto_mergeable:['可三方合并','info'], conflict:['存在冲突','bad'],
-  already_applied:['已同步','quiet'], historical:['历史 Diff','quiet']};
-const indicator = key => key ? chip(...conflicts[key]) : '';
+const status = p => chip(p.status,p.status);
+const conflicts = {clean:'good', auto_mergeable:'info', conflict:'bad', already_applied:'quiet', historical:'quiet'};
+const indicator = key => key ? chip(key,conflicts[key]) : '';
 const stats = f => `<span class="stat"><span class="good">+${f.added}</span> <span class="bad">−${f.deleted}</span></span>`;
-const byline = p => `<span class="meta">${esc(p.author)}${p.source_session?' · Session '+esc(p.source_session):''} · ${date(p.updated_at)}</span>`;
+const byline = p => `<span class="meta">${esc(p.author)}${p.source_session?' · '+label('session',{id:p.source_session}):''} · ${date(p.updated_at)}</span>`;
 const btn = (action,label,attrs='') => `<button data-do="${action}" ${attrs}>${label}</button>`;
 const toggle = (action,label,on) => btn(action,label,`aria-pressed="${on}"`);
 let toastTimer;
-function toast(text) {
-  $('#toast').textContent = text;
+function toast(markup) {
+  $('#toast').innerHTML = markup;
   $('#toast').hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(()=>$('#toast').hidden=true,3500);
+}
+// Preserve compiler and transport diagnostics verbatim alongside localized messages.
+function errorView(err) {
+  const key=err.uiKey || ({
+    'No changes to save':'unchanged',
+    'Remove all conflict markers before saving':'removeMarkers',
+    'This would remove the last change. Close the PR instead.':'noFiles'
+  })[err.message];
+  return key ? label(key) : label('failed') + (err.message?' · '+esc(err.message):'');
+}
+function uiError(key) {
+  return Object.assign(new Error(UI.t('pr.'+key)),{uiKey:key});
 }
 const transport=new Worker('/assets/pr-worker.js');
 const pending=new Map();
@@ -6999,10 +7652,10 @@ transport.onmessage=({data:{key,result,code}})=>{
   const {resolve,reject}=pending.get(key);
   pending.delete(key);
   if (result.ok) resolve(result);
-  else reject(Object.assign(new Error(result.error||'请求失败'),{result,code}));
+  else reject(Object.assign(new Error(result.error||''),{result,code}));
 };
 transport.onerror=()=>{
-  pending.forEach(({reject})=>reject(new Error('无法读取 PR')));
+  pending.forEach(({reject})=>reject(uiError('unreadable')));
   pending.clear();
 };
 function request(path='', data, headers={}) {
@@ -7015,13 +7668,13 @@ function request(path='', data, headers={}) {
 
 async function list() {
   const {prs,counts} = await request();
-  const labels = {active:'待审 Active',merged:'已合并 Merged',closed:'已关闭 Closed',all:'全部 All'};
-  let filter = Object.keys(labels).includes(audit.filter) ? audit.filter : 'active';
+  const filters = ['active','merged','closed','all'];
+  let filter = filters.includes(audit.filter) ? audit.filter : 'active';
   app.className = 'list';
-  app.innerHTML = `<h1>Pull requests</h1>
-    <div class="row filters">${Object.entries(labels).map(([key,label]) =>
-      `<button data-filter="${key}" aria-pressed="${filter===key}">${label} · ${counts[key]}</button>`).join('')}
-      <input id="search" type="search" placeholder="搜索标题、作者或文件…" aria-label="搜索 PR"></div>
+  app.innerHTML = `<h1>${label('heading')}</h1>
+    <div class="row filters">${filters.map(key =>
+      `<button data-filter="${key}" aria-pressed="${filter===key}">${label(key)} · ${counts[key]}</button>`).join('')}
+      <input id="search" type="search" ${UI.attrs('placeholder','pr.searchHint')} ${UI.attrs('aria-label','pr.search')}></div>
     <div class="box" id="rows"></div>`;
   function draw() {
     const needle = $('#search').value.trim().toLowerCase();
@@ -7029,12 +7682,12 @@ async function list() {
       [p.title,p.author,...Object.keys(p.files)].some(t=>t.toLowerCase().includes(needle)));
     $('#rows').innerHTML = visible.map(p => `<article>
       <div>${status(p)}</div>
-      <div><h2><a href="/prs/${p.id}"><span class="quiet">#${p.number}</span> ${esc(p.title)}</a> ${chip('rev '+p.current_rev)}</h2>
+      <div><h2><a href="/prs/${p.id}"><span class="quiet">#${p.number}</span> ${esc(p.title)}</a> ${chip('rev','quiet',{number:p.current_rev})}</h2>
       <div class="meta">${byline(p)}</div></div>
-      <div class="row push meta">${Object.keys(p.files).length} files ${stats(p.revisions.at(-1))}
-      ${chip(p.open_comments+' 未解决')} ${indicator(p.overall_status)}</div></article>`).join('') ||
-      `<div class="empty"><h2>${prs.length?'没有匹配的 PR':'还没有 PR'}</h2>
-      <p class="quiet">仅当用户明确要求提交 PR 或审阅提案时，代理才使用 <code>scripts/submit_pr.py</code> 提交。默认不创建 PR。</p></div>`;
+      <div class="row push meta">${countFiles(Object.keys(p.files).length)} ${stats(p.revisions.at(-1))}
+      ${chip('unresolved','quiet',{count:p.open_comments})} ${indicator(p.overall_status)}</div></article>`).join('') ||
+      `<div class="empty"><h2>${label(prs.length?'noMatch':'empty')}</h2>
+      <p class="quiet">${label('emptyHint')}</p></div>`;
   }
   const search = $('#search');
   search.value = typeof audit.search==='string' ? audit.search : '';
@@ -7090,28 +7743,30 @@ let inline=['inline','sbs'].includes(audit.layout) ? audit.layout==='inline' : p
 let previews, draft, anchors=[], current=-1, collapsed=new Set();
 let editing=null;
 const outdated=new Set();
-const editable = f => active(pr) && f.action!=='delete';
+const editable = f => active(pr) && f.action!=='delete' && f.conflict_status!=='historical';
 const chosen = () => files.filter(f=>selected.has(f.path));
 const blocked = () => !selected.size || chosen().some(f=>f.conflict_status==='conflict');
-const selection = () => `已选 ${selected.size} / ${files.length} 个文件`;
+const selection = () => label('selected',{count:selected.size,total:files.length});
 const openCount = path => detail.comments.filter(c=>c.status==='open' && c.file===path).length;
 
 function decision() {
-  if (pr.status==='closed') return `<div class="row box pad closed">Closed · ${date(pr.closed_at)} ${esc(pr.close_reason)}
-    ${btn('reopen','Reopen 重新打开','class="push"')}</div>`;
+  if (pr.status==='closed') return `<div class="row box pad closed">${label('closed')} · ${date(pr.closed_at)} ${esc(pr.close_reason)}
+    ${btn('reopen',label('reopen'),'class="push"')}</div>`;
   if (pr.status==='merged') {
     const m = pr.merge_info;
     const ids = Object.values(m.snapshot_ids).filter(Boolean).join(', ');
-    return `<div class="notice merged"><h2>Merged · ${date(m.merged_at)}</h2>
-      <p>已合并 · ${esc(m.merged_files.join(', '))}</p><p>已跳过 · ${esc(m.skipped_files.join(', ')||'无')}</p>
-      <p>${m.merge_strategy} · ${m.created_snapshot?'已创建快照':m.synced_latest?'已同步快照':'未更新快照'} ${esc(ids)}
-      ${detail.has_latex?(m.pdf_rebuilt?' · PDF 已重编':' · PDF 未重编'):''}</p>
-      ${detail.has_latex?'<a href="/pdf">查看 PDF</a>　<a href="/en">查看 LaTeX</a>':'<a href="/">查看 Markdown</a>'}</div>`;
+    return `<div class="notice merged"><h2>${label('merged')} · ${date(m.merged_at)}</h2>
+      <p>${label('merged')} · ${esc(m.merged_files.join(', '))}</p>
+      <p>${label('skipped')} · ${esc(m.skipped_files.join(', '))||label('none')}</p>
+      <p>${label(m.merge_strategy)} · ${label(m.created_snapshot?'created':m.synced_latest?'synced':'noUpdate')} ${esc(ids)}
+      ${detail.has_latex?' · '+label(m.pdf_rebuilt?'rebuilt':'notRebuilt'):''}</p>
+      ${detail.has_latex?`<a href="/pdf">${label('view',{type:'PDF'})}</a> · <a href="/en">${label('view',{type:'LaTeX'})}</a>`:
+        `<a href="/">${label('view',{type:'Markdown'})}</a>`}</div>`;
   }
   return `<div class="row box pad decision">
-    ${btn('merge','Merge 合并进论文','class="primary"')}
-    ${btn('changes','Request Changes 退回修改','class="request"')}
-    ${btn('close','Close 关闭 PR')}<span class="push meta" id="selected">${selection()}</span></div>`;
+    ${btn('merge',label('merge'),'class="primary"')}
+    ${btn('changes',label('request'),'class="request"')}
+    ${btn('close',label('close'))}<span class="push meta" id="selected">${selection()}</span></div>`;
 }
 
 function selectionQuery(paths) {
@@ -7144,16 +7799,17 @@ function renderDetail(next) {
   detail=next; pr=next.pr; files=Object.values(next.files); previews=next.cached_previews;
   const paths=new Set(Array.isArray(audit.collapsed) ? audit.collapsed : []);
   collapsed=new Set(files.map(f=>f.path).filter(path=>paths.has(path)));
-  document.title=`#${pr.number} ${pr.title} · ${initialTitle}`;
-  app.innerHTML=`<a href="/prs">← All PRs</a>
+  UI.titlePrefix=`#${pr.number} ${pr.title} · ${initialTitle}`;
+  app.innerHTML=`<a href="/prs">${label('back')}</a>
     <h1 class="heading"><span class="quiet">#${pr.number}</span> ${esc(pr.title)}</h1>
-    <div class="row">${status(pr)} ${byline(pr)} ${stats(detail)} · ${files.length} files ${indicator(detail.overall_status)}</div>
-    <details class="history" ${$('.history')?.open?'open':''}><summary>${chip('rev '+pr.current_rev)} 修订记录</summary>
-      <ol>${pr.revisions.map(r=>`<li>rev ${r.rev} · ${date(r.created_at)} · ${stats(r)} ${esc(r.note)}
+    <div class="row">${status(pr)} ${byline(pr)} ${stats(detail)} · ${countFiles(files.length)} ${indicator(detail.overall_status)}</div>
+    <details class="history" ${$('.history')?.open?'open':''}><summary>${chip('rev','quiet',{number:pr.current_rev})} ${label('history')}</summary>
+      <ol>${pr.revisions.map(r=>`<li>${label('rev',{number:r.rev})} · ${date(r.created_at)} · ${stats(r)}
+      ${r.manual_file ? label('manual',{file:r.manual_file}) : esc(r.note)}
       <div class="quiet">${esc(r.files.join(', '))}</div></li>`).join('')}</ol></details>
-    <section class="box summary gap"><h3>Summary</h3><div>${markdown(pr.summary)||'<span class="quiet">暂无说明</span>'}</div></section>
+    <section class="box summary gap"><h3>${label('summary')}</h3><div>${markdown(pr.summary)||`<span class="quiet">${label('noSummary')}</span>`}</div></section>
     <section class="gap" id="decision">${decision()}</section><div id="alert" role="alert"></div>
-    <nav class="tabs" aria-label="审阅方式"></nav><div id="review"></div>`;
+    <nav class="tabs" ${UI.attrs('aria-label','pr.review')}></nav><div id="review"></div>`;
   showTab();
   refreshActiveCount();
 }
@@ -7162,18 +7818,19 @@ function showTab() {
   remember({tab});
   stopViewer();
   drawer(false);
-  const tabs=[['files','Files Changed','文字与源码 Diff']];
-  if (detail.has_latex) tabs.push(['redline','Redline PDF','红线对比'],['preview','Preview PDF','合并后预览']);
-  $('.tabs').innerHTML=tabs.map(([key,title,sub])=>toggle(key,`${title}<small> · ${sub}</small>`,key===tab)).join('');
+  const tabs=detail.has_latex ? ['files','redline','preview'] : ['files'];
+  $('.tabs').innerHTML=tabs.map(key=>toggle(key,
+    `${label(key+'Tab')}<small> · ${label(key+'Sub')}</small><span hidden class="stale">${label('outdated')}</span>`,
+    key===tab)).join('');
   markPreviews();
   $('#drawer').hidden=tab!=='files';
   if (tab!=='files') return pdfTab();
   $('#review').innerHTML=`<div class="layout"><aside class="box tree">
-    <div class="row"><strong>Files · ${files.length}</strong><span id="file-count" class="meta push"></span></div>
+    <div class="row"><strong>${label('files')} · ${files.length}</strong><span id="file-count" class="meta push"></span></div>
     ${files.map((f,i)=>`<div class="row">${checkbox(i)}
       <button data-do="jump" data-index="${i}" class="file-link">
-        <span class="dot ${conflicts[f.conflict_status][1]}" title="${conflicts[f.conflict_status][0]}"></span>
-        <span class="path">${esc(f.path)}</span>${chip(f.action[0].toUpperCase())}${stats(f)}</button></div>`).join('')}
+        <span class="dot ${conflicts[f.conflict_status]}" ${UI.attrs('title','pr.'+f.conflict_status)}></span>
+        <span class="path">${esc(f.path)}</span><span class="chip quiet" ${UI.attrs('title','pr.'+f.action)}>${f.action[0].toUpperCase()}</span>${stats(f)}</button></div>`).join('')}
     </aside><div class="files"><div class="row tools"></div><div id="cards"></div></div></div>`;
   drawFiles();
 }
@@ -7181,7 +7838,9 @@ function markPreviews() {
   for (const button of all('.tabs button')) {
     const key=button.dataset.do, stale=outdated.has(key) && !previews[key];
     button.classList.toggle('outdated',stale);
-    button.title=stale?'修订已更新，请重新生成 PDF':'';
+    button.querySelector('.stale').hidden=!stale;
+    if (stale) UI.attr(button,'title','pr.stalePreview');
+    else { button.removeAttribute('data-i18n-title'); button.removeAttribute('title'); }
   }
 }
 function drawer(show) {
@@ -7193,12 +7852,12 @@ $('#drawer').onclick=()=>drawer(true);
 $('#shade').onclick=()=>drawer(false);
 phone.onchange=()=>drawer(false);
 function checkbox(i) {
-  return `<input type="checkbox" data-select="${i}" aria-label="选择 ${esc(files[i].path)}" ${active(pr)?'':'disabled'}>`;
+  return `<input type="checkbox" data-select="${i}" ${UI.attrs('aria-label','pr.select',{path:files[i].path})} ${active(pr)?'':'disabled'}>`;
 }
 function syncChecks() {
   all('[data-select]').forEach(el=>el.checked=selected.has(files[el.dataset.select].path));
-  if ($('#selected')) $('#selected').textContent=selection();
-  $('#file-count').textContent=active(pr)?selection():'只读';
+  if ($('#selected')) $('#selected').innerHTML=selection();
+  $('#file-count').innerHTML=active(pr)?selection():label('readOnly');
 }
 app.onchange=e=>{
   const index=e.target.dataset.select;
@@ -7217,7 +7876,7 @@ app.onchange=e=>{
         markPreviews();
         if (tab!=='files' && previews[tab] && !$('#sheets canvas') && !building) pdfTab();
       }
-    }).catch(err=>toast(err.message));
+    }).catch(err=>toast(errorView(err)));
   }
 };
 
@@ -7227,12 +7886,16 @@ function anchor(data, changed, content) {
     data-line="${data.line||data.start_line}" data-side="${data.side}">${content}
     <div class="threads"></div></div>`;
 }
+function blockKind(kind) {
+  if (/^h[1-6]$/.test(kind)) return label('headingLevel',{level:kind[1]});
+  return label(({p:'paragraph',para:'paragraph',math:'equation'})[kind]||kind);
+}
 function rendered(f) {
   return f.rendered_blocks.map((b,index)=>anchor({file:f.path,side:b.new_raw?'right':'left',
     start_line:b.start_line,end_line:b.end_line,quote:b.new_raw||b.old_raw},b.status!=='equal',
-    `<div class="block"><div class="row line-label">L${b.start_line}–${b.end_line} · ${esc(b.kind)}
-      ${btn('comment','批注','class="flat push"')}
-      ${editable(f) && b.status!=='delete'?btn('edit-block','编辑',`class="flat edit-trigger" data-index="${index}"`):''}</div>
+    `<div class="block"><div class="row line-label">L${b.start_line}–${b.end_line} · ${blockKind(b.kind)}
+      ${btn('comment',label('comment'),'class="flat push"')}
+      ${editable(f) && b.status!=='delete'?btn('edit-block',label('edit'),`class="flat edit-trigger" data-index="${index}"`):''}</div>
       ${inline?`<div class="prose">${b.inline_html}</div>`:
       `<div class="split"><div class="prose">${b.old_html}</div><div class="prose">${b.new_html}</div></div>`}</div>`)).join('');
 }
@@ -7240,20 +7903,20 @@ function source(f) {
   return f.unified_hunks.map(h=>`<div class="hunk">${esc(h.header)}</div>`+h.lines.map(l=>anchor(
     {file:f.path, side:l.new_line?'right':'left',line:l.new_line||l.old_line, quote:l.text},l.type!=='ctx',
     `<div class="line ${l.type}"><span class="quiet">${l.old_line??''}</span><span class="quiet">${l.new_line??''}</span>
-    ${btn('comment','+','aria-label="添加行批注"')}<span>${l.type==='add'?'+':l.type==='del'?'−':''}</span><code>${l.html}</code></div>`
-    )).join('')).join('')||'<p class="pad quiet">无行差异</p>';
+    ${btn('comment','+',UI.attrs('aria-label','pr.lineNote'))}<span>${l.type==='add'?'+':l.type==='del'?'−':''}</span><code>${l.html}</code></div>`
+    )).join('')).join('')||`<p class="pad quiet">${label('noDiff')}</p>`;
 }
 function fileCard(f,i) {
   const info=f.conflict_status==='conflict'?
-    `<div class="notice bad"><details><summary>修改重叠，无法合并此文件 · 展开冲突标记</summary><pre>${esc(f.conflict_text)}</pre></details>
-      ${editable(f)?btn('resolve-conflict','解决冲突并编辑','class="resolve-edit gap"'):''}</div>`:
-    f.conflict_status==='auto_mergeable'?'<div class="notice info">当前稿另有不重叠的修改，三方合并会保留双方改动。</div>':'';
+    `<div class="notice bad"><details><summary>${label('overlap')}</summary><pre>${esc(f.conflict_text)}</pre></details>
+      ${editable(f)?btn('resolve-conflict',label('resolveConflict'),'class="resolve-edit gap"'):''}</div>`:
+    f.conflict_status==='auto_mergeable'?`<div class="notice info">${label('disjoint')}</div>`:'';
   const useBlocks=mode==='rendered' && f.rendered_blocks.length;
   return `<section class="box card" id="file-${i}"><div class="row card-head">
     ${checkbox(i)} ${btn('fold',esc(f.path),`data-index="${i}"`)}
-    ${chip(f.action[0].toUpperCase()+' · '+f.kind)} ${indicator(f.conflict_status)} ${stats(f)}
+    <span class="chip quiet">${label(f.action)} · ${label(f.kind)}</span> ${indicator(f.conflict_status)} ${stats(f)}
     <span class="meta comments-count"></span>
-    ${editable(f)?btn('edit-file','编辑整文件','class="file-edit"'):''}</div>
+    ${editable(f)?btn('edit-file',label('editFile'),'class="file-edit"'):''}</div>
     <div class="card-body">${info}${useBlocks?rendered(f):source(f)}
     <div class="other-threads"></div></div></section>`;
 }
@@ -7284,6 +7947,19 @@ function filePosition() {
     offset:block.getBoundingClientRect().top-line});
   return pos;
 }
+// A translation can reflow the summary or file headers above the reader.
+UI.preservePosition(update => {
+  const port = $('.files');
+  if (!port || (!scrollY && !port.scrollTop)) return update();
+  const line = readingLine();
+  const anchor = all('#cards .anchor').find(el => el.getBoundingClientRect().bottom > line);
+  const before = anchor && anchor.getBoundingClientRect().top - line;
+  update();
+  if (!anchor || !anchor.isConnected) return;
+  const delta = anchor.getBoundingClientRect().top - readingLine() - before;
+  if (port.scrollHeight > port.clientHeight && getComputedStyle(port).overflowY !== 'visible') port.scrollTop += delta;
+  else window.scrollBy(0, delta);
+});
 function restoreFiles() {
   const port=$('.files'), mount=$('#cards').firstChild, pos=audit.files;
   const explicit=fileHash.test(location.hash) && document.getElementById(location.hash.slice(1));
@@ -7315,10 +7991,10 @@ function restoreFiles() {
 function drawFiles() {
   restoringPosition=true;
   anchors=[]; current=-1;
-  $('.tools').innerHTML=toggle('rendered','渲染逐词 Diff',mode==='rendered')+
-    toggle('source','源码行号 Diff',mode==='source')+
-    (mode==='rendered'?toggle('inline','Inline',inline)+toggle('split','Side by Side',!inline):'')+
-    btn('prev','[ 上一处','class="push"')+btn('next','下一处 ]')+btn('expand','全部展开')+btn('collapse','全部折叠');
+  $('.tools').innerHTML=toggle('rendered',label('rendered'),mode==='rendered')+
+    toggle('source',label('source'),mode==='source')+
+    (mode==='rendered'?toggle('inline',label('inline'),inline)+toggle('split',label('split'),!inline):'')+
+    btn('prev',label('prev'),'class="push"')+btn('next',label('next'))+btn('expand',label('expand'))+btn('collapse',label('collapse'));
   $('#cards').innerHTML=files.map(fileCard).join('')+'<div id="unmatched"></div>';
   files.forEach((f,i)=>fold(i,collapsed.has(f.path)));
   for (const root of all('.prose')) renderMathInElement(root,{
@@ -7361,20 +8037,44 @@ function candidateBlock(f, ref, src) {
 function readCandidate(file) {
   return request('/source?'+new URLSearchParams({file}));
 }
-async function openCandidate(button, action, index) {
+function candidateAvailable(next) {
+  switchBlock(editing,next);
+  if (!editing) return true;
+  drawer(false);
+  focusEditor(editing.input);
+  toast(label('finishEdit'));
+  return false;
+}
+async function openCandidate(button, action, index, hit, line) {
   const card=button.closest('.card'), i=Number(card.id.slice(5)), f=files[i];
   if (!editable(f)) return;
+  $('#sel-bubble').hidden=true;
+  getSelection()?.removeAllRanges();
+  if (!candidateAvailable(button.closest('.block') || card)) return;
   if (collapsed.has(f.path)) { fold(i,false); saveFolds(); }
-  const state=editing={button,card,position:filePosition()};
+  const state=editing={button,card,position:filePosition(),hit};
   try {
     const src=await readCandidate(f.path);
-    if (!src.editable) throw new Error('此文件已只读，请刷新 PR。');
+    if (!src.editable) throw uiError('fileLocked');
     const resolve=action==='resolve-conflict';
-    if (resolve && !src.conflict_text) throw new Error('冲突状态已变化，请刷新 PR。');
+    if (resolve && !src.conflict_text) throw uiError('conflictChanged');
     const ref=action==='edit-block' && f.rendered_blocks[index];
     const block=ref && candidateBlock(f,ref,src);
-    const hint=ref && !block?'无法唯一定位该段落，已打开最新候选文件。':
-      src.rev!==pr.current_rev?'已载入较新的 PR 修订，请核对后再保存。':'';
+    let hint=ref && !block?'pr.blockMissing':
+      src.rev!==pr.current_rev?'pr.newRevision':'';
+    if (line) {
+      // A three-way diff may include lines absent from the literal candidate.
+      const rows=src.content.split(/\r\n?|\n/);
+      let n=line.line-1;
+      if (rows[n]!==line.quote) {
+        n=rows.indexOf(line.quote);
+        if (n<0 || rows.lastIndexOf(line.quote)!==n) {
+          hint='pr.lineMissing';
+          n=0;
+        }
+      }
+      state.lineIndex=n;
+    }
     mountCandidate(state,src,resolve,block,hint);
   } catch(err) {
     editing=null;
@@ -7394,56 +8094,79 @@ function mountCandidate(state,src,resolve,block,hint,previous) {
   const newline=(raw.match(/\r\n?|\n/) || src.content.match(/\r\n?|\n/))?.[0] || '\n';
   input.value=raw;
   const initial=input.value;
-  get('#edit-title').textContent=resolve?'解决冲突并编辑':block?'编辑段落':'编辑整文件';
-  get('.edit-file').textContent=src.file+(block?' · L'+block.start_line+'–'+block.end_line:'')+' · rev '+src.rev;
-  get('.edit-hint').textContent=hint+(resolve?'请合并双方改动并删除所有冲突标记。':'')+
-    '保存只更新此 PR，合并前不会修改原稿。'+
-    (detail.has_latex && !selected.has(src.file)?'刷新红线 PDF 时会勾选此文件。':'');
-  cancel.textContent='取消 (Esc)';
-  save.textContent=(block?'保存':'保存为新修订')+' (⌘↵)';
+  UI.set(get('#edit-title'),resolve?'pr.resolveConflict':block?'pr.editBlock':'pr.editFile');
+  if (block) get('.edit-file').textContent=src.file;
+  else {
+    UI.set(get('.edit-file'),'pr.editorFile',{file:src.file,number:src.rev});
+    get('.edit-hint').innerHTML=[
+      hint && UI.html(hint), resolve && label('removeMarkers'), label('onlyPR'),
+      detail.has_latex && !selected.has(src.file) && label('willSelect')
+    ].filter(Boolean).join(' ');
+  }
+  UI.set(cancel,'pr.cancelEdit');
+  UI.set(save,block?'pr.saveEdit':'pr.saveRev');
   save.classList.add('primary');
   build.hidden=!detail.has_latex;
-  build.textContent='保存并刷新红线 PDF (⇧⌘↵)';
+  UI.set(build,'pr.saveBuild');
   const note=document.createElement('input');
   note.className='edit-note';
-  note.placeholder='修订说明（可选）';
-  note.setAttribute('aria-label','修订说明');
+  UI.attr(note,'placeholder',block?'pr.note':'pr.noteOptional');
+  UI.attr(note,'aria-label','pr.note');
   note.maxLength=240;
   note.value=state.note || '';
-  get('.edit-foot').before(note);
-  if (block) button.closest('.block').after(box);
-  else card.querySelector('.card-body').prepend(box);
-  function inspect(label,text) {
-    get('summary').textContent=label;
+  state.inplace=!!block;
+  if (block) {
+    get('.edit-foot').prepend(note);
+    placeInBlock(box,button.closest('.block').querySelector('.prose:last-child'),block,hint);
+  } else {
+    get('.edit-foot').before(note);
+    card.querySelector('.card-body').prepend(box);
+  }
+  function inspect(key,text,params) {
+    UI.set(get('summary'),key,params);
     get('pre').textContent=text;
     compare.hidden=false;
     compare.open=true;
   }
-  if (previous!=null) inspect('之前的草稿 · 请对照上方最新文件手动合并',previous);
-  const dirty=()=>state.dirty=previous!=null || input.value!==initial || !!note.value;
+  if (previous!=null) inspect('pr.previousDraft',previous);
+  const dirty=()=>state.dirty=!reload.hidden || previous!=null || input.value!==initial || !!note.value;
   note.oninput=dirty;
-  const observer=numberEditorLines(box,input,block?.start_line || 1,dirty);
-  const rect=box.getBoundingClientRect();
-  if (rect.bottom>innerHeight-12 || rect.top<readingLine()) box.scrollIntoView({block:'nearest'});
-  input.focus({preventScroll:true});
-  input.setSelectionRange(0,0);
-  function remove() {
-    observer.disconnect();
-    box.remove();
+  const observer=sizeEditor(box,input,dirty);
+  let at=block?editOffset(initial,state.hit):0;
+  if (!block) {
+    const rect=box.getBoundingClientRect();
+    if (rect.bottom>innerHeight-12 || rect.top<readingLine()) {
+      window.scrollBy(0,rect.top-readingLine()-8);
+    }
+    if (state.lineIndex && previous==null) {
+      at=initial.split('\n',state.lineIndex).join('\n').length+1;
+      const row=get('.edit-mirror').children[state.lineIndex];
+      input.scrollTop=row.offsetTop-input.clientHeight/2;
+    }
   }
-  cancel.onclick=()=>{
+  input.focus({preventScroll:true});
+  input.setSelectionRange(at,at);
+  initTexEditor(box,input,block,src.file,at);
+  function remove() {
+    removeEditor(box,observer);
+  }
+  state.close=(restore=true)=>{
     if (state.busy) return;
     remove();
     editing=null;
-    button.focus({preventScroll:true});
-    window.scrollTo(0,state.position.scrollY);
+    if (restore) {
+      button.focus({preventScroll:true});
+      window.scrollTo(0,state.position.scrollY);
+    }
   };
+  cancel.onclick=()=>state.close();
   function busy(flag) {
+    lockVisual(box,flag);
     state.busy=input.readOnly=note.readOnly=save.disabled=build.disabled=cancel.disabled=reload.disabled=flag;
     card.querySelectorAll('[data-select]').forEach(el=>el.disabled=flag);
   }
-  function warn(text) {
-    error.textContent=text;
+  function warn(markup) {
+    error.innerHTML=markup;
     error.hidden=false;
     error.scrollIntoView({block:'nearest'});
   }
@@ -7453,22 +8176,23 @@ function mountCandidate(state,src,resolve,block,hint,previous) {
       const latest=await readCandidate(src.file);
       const conflict=resolve && !!latest.conflict_text;
       if (!latest.editable) {
-        inspect('当前候选文件（只读）',latest.content);
-        return warn('此 PR 或文件已只读，草稿已保留。');
+        inspect('pr.readOnlyCandidate',latest.content);
+        return warn(label('readOnlyDraft'));
       }
       state.note=note.value;
       state.dirty=true;
       remove();
-      mountCandidate(state,latest,conflict,null,'已载入最新修订，草稿保留在下方。',input.value);
-    } catch(err) { warn(err.message+' · 草稿已保留'); }
+      mountCandidate(state,latest,conflict,null,'pr.latestLoaded',input.value);
+    } catch(err) { warn(errorView(err)+' · '+label('retained')); }
     finally { busy(false); }
   };
   async function submit(rebuild) {
     if (state.busy || !reload.hidden) return;
     busy(true);
     error.hidden=true;
-    const action=rebuild?build:save, label=action.textContent;
-    action.textContent=rebuild?'保存并编译中…':'保存中…';
+    const button=rebuild?build:save;
+    const action=block?button.firstElementChild:button, original=action.dataset.i18n;
+    UI.set(action,rebuild?'pr.savingBuild':'pr.saving');
     const data={file:src.file,expected_rev:src.rev,expected_etag:src.etag,mode,note:note.value,
       content:input.value===initial?raw:input.value.replace(/\n/g,newline)};
     if (block) Object.assign(data,{start:block.start,end:block.end});
@@ -7486,12 +8210,16 @@ function mountCandidate(state,src,resolve,block,hint,previous) {
       if (err.code===409 || err.code===412) {
         save.hidden=build.hidden=true;
         reload.hidden=false;
-        reload.textContent='载入最新文件并对照草稿';
-        warn('修订或原稿已变化，草稿已保留。'+err.message);
-      } else warn(err.message);
+        UI.set(reload,'pr.compareDraft');
+        warn(label('stale'));
+        try {
+          const latest=await readCandidate(src.file);
+          inspect('pr.current',resolve && latest.conflict_text || latest.content,{number:latest.rev});
+        } catch { /* Keep the draft and let the reviewer retry the read. */ }
+      } else warn(errorView(err));
     } finally {
       busy(false);
-      action.textContent=label;
+      UI.set(action,original);
     }
   }
   save.onclick=()=>submit(false);
@@ -7523,11 +8251,11 @@ function refreshCandidate(result,position,path,resolved) {
     tab=pdf.mode;
   }
   renderDetail(next);
-  const message='已保存 rev '+result.pr.current_rev+(result.removed_file?' · 已撤回该文件的改动':'');
+  const message=label('saved',{number:result.pr.current_rev})+(result.removed_file?' · '+label('withdrawn'):'');
   if (pdf && !fresh) {
-    $('#alert').innerHTML='<div class="notice warn gap">'+esc(message)+' · PDF 未刷新。'+
+    $('#alert').innerHTML='<div class="notice warn gap">'+message+' · '+label('notUpdated')+' '+
       esc(pdf.error)+logView(pdf)+'</div>';
-    toast(message+' · PDF 未刷新，请查看页首提示');
+    toast(message+' · '+label('checkNotice'));
   } else toast(message);
 }
 
@@ -7541,29 +8269,73 @@ function threadTarget(c) {
 }
 function drawComments() {
   all('.threads,.other-threads,#unmatched').forEach(el=>el.replaceChildren());
-  all('.comments-count').forEach((el,i)=>el.textContent=openCount(files[i].path)+' 未解决');
+  all('.comments-count').forEach((el,i)=>UI.set(el,'pr.unresolved',{count:openCount(files[i].path)}));
   detail.comments.forEach((c,i)=>{
     const open=c.status==='open';
     threadTarget(c).insertAdjacentHTML('beforeend',`<article class="thread ${open?'':'resolved'}" data-note="${i}">
-      <div class="meta">${esc(c.author)} · ${date(c.updated_at)} · ${esc(c.file)} L${c.line||c.start_line||'–'} · ${open?'未解决':'已解决'}</div>
+      <div class="meta">${esc(c.author)} · ${date(c.updated_at)} · ${esc(c.file)} L${c.line||c.start_line||'–'} · ${label(open?'openNote':'resolved')}</div>
       ${c.quote?`<blockquote>${esc(c.quote)}</blockquote>`:''}<p>${esc(c.body)}</p>
-      <div class="row">${btn('edit','编辑 Edit')+btn('resolve',open?'解决 Resolve':'重新打开 Reopen')+btn('delete','删除 Delete','class="flat bad"')}</div></article>`);
+      <div class="row">${btn('edit',label('edit'))+btn('resolve',label(open?'resolve':'reopen'))+btn('delete',label('deleteNote'),'class="flat bad"')}</div></article>`);
   });
   if (!draft) return;
   const target=threadTarget(draft.anchor);
   target.insertAdjacentHTML('beforeend',`<div class="composer">
     <strong>${esc(draft.anchor.file)} · L${draft.anchor.line||draft.anchor.start_line||'–'}</strong>
-    <textarea id="body" rows="3" placeholder="添加审阅意见…"></textarea>
-    <div role="alert" class="bad">${esc(draft.error)}</div>
-    <div class="row">${btn('save','保存批注','class="primary"')}${btn('cancel','取消')}</div></div>`);
+    <textarea id="body" rows="3" ${UI.attrs('placeholder','pr.commentHint')} ${UI.attrs('aria-label','pr.comment')}></textarea>
+    <div role="alert" class="bad">${draft.stale?label('staleNotes'):''}</div>
+    <div class="row">${btn('save',label('saveNote'),'class="primary"')}${btn('cancel',label('cancel'))}</div></div>`);
   $('#body').value=draft.text;
   $('#body').oninput=e=>draft.text=e.target.value;
 }
 function compose(anchor,existing) {
-  if (draft?.text && !confirm('放弃当前批注草稿？')) return;
+  if (draft?.text && !confirm(UI.t('pr.discard'))) return;
   draft={anchor,text:existing?.body||'',edit:existing?.id};
   drawComments();
   $('#body').focus();
+}
+if (id) {
+  const bubble=$('#sel-bubble');
+  function selectionAction() {
+    bubble.hidden=true;
+    const sel=getSelection();
+    if (editing || tab!=='files' || !sel?.rangeCount || sel.isCollapsed) return;
+    const range=sel.getRangeAt(0);
+    const node=range.commonAncestorContainer;
+    const body=(node.nodeType===1?node:node.parentElement)?.closest('.prose,.line code');
+    const anchor=body?.closest('[data-anchor]');
+    const quote=sel.toString().trim();
+    if (!anchor || quote.length<2) return;
+    const data=anchors[anchor.dataset.anchor];
+    const rect=range.getBoundingClientRect();
+    bubble.hidden=false;
+    bubble.style.left=Math.max(8,Math.min(innerWidth-bubble.offsetWidth-8,
+      rect.left+(rect.width-bubble.offsetWidth)/2))+'px';
+    bubble.style.top=(phone.matches ? innerHeight-bubble.offsetHeight-16 :
+      rect.top>readingLine()+48 ? rect.top-bubble.offsetHeight-6 : rect.bottom+6)+'px';
+    bubble.onclick=()=>{
+      bubble.hidden=true;
+      sel.removeAllRanges();
+      compose({...data,quote:quote.slice(0,220)});
+    };
+  }
+  bubble.onmousedown=e=>e.preventDefault();
+  document.addEventListener('selectionchange',selectionAction);
+  window.addEventListener('scroll',()=>bubble.hidden=true,{passive:true});
+  app.addEventListener('dblclick',async e=>{
+    if (ignoreEdit(e)) return;
+    const body=e.target.closest('.prose,.line');
+    const anchor=body?.closest('[data-anchor][data-side=right]');
+    if (!anchor) return;
+    try {
+      if (body.matches('.line')) {
+        const button=body.closest('.card').querySelector('.file-edit');
+        if (button) await openCandidate(button,'edit-file',null,null,anchors[anchor.dataset.anchor]);
+      } else if (body.matches(':last-child')) {
+        const button=body.closest('.block').querySelector('.edit-trigger');
+        if (button) await openCandidate(button,'edit-block',button.dataset.index,editHit(body));
+      }
+    } catch(err) { toast(errorView(err)); }
+  });
 }
 let saving=false;
 async function saveNotes(action,c) {
@@ -7575,7 +8347,7 @@ async function saveNotes(action,c) {
     if (index<0) list.push({...draft.anchor,id:undefined,body:draft.text});
     else list[index]={...list[index],body:draft.text};
   } else if (action==='delete') {
-    if (!confirm('删除这条批注？')) return;
+    if (!confirm(UI.t('pr.confirmDelete'))) return;
     list.splice(list.indexOf(c),1);
   } else list[list.indexOf(c)]={...c,status:c.status==='open'?'resolved':'open'};
   saving=true;
@@ -7586,9 +8358,8 @@ async function saveNotes(action,c) {
   } catch (err) {
     if (err.code!==412) throw err;
     detail.comments=err.result.comments; detail.comments_etag=err.result.etag;
-    const msg='其他窗口已更新批注，已载入最新内容。草稿已保留，请核对后再保存。';
-    if (draft) draft.error=msg;
-    toast(msg);
+    if (draft) draft.stale=true;
+    toast(label('staleNotes'));
   } finally {
     saving=false;
   }
@@ -7596,26 +8367,32 @@ async function saveNotes(action,c) {
 }
 
 function modal(title,body) {
-  panel.innerHTML=`<div class="row"><h2 id="panel-title">${title}</h2>${btn('dismiss','✕','class="push flat" aria-label="关闭"')}</div>
+  panel.innerHTML=`<div class="row"><h2 id="panel-title">${label(title)}</h2>
+    ${btn('dismiss','✕','class="flat" '+UI.attrs('aria-label','pr.dismiss'))}</div>
     <div class="gap">${body}</div><div id="panel-error" class="bad gap" role="alert"></div>`;
+  // The toolbar is inert while a native dialog is open.
+  const language=UI.button();
+  language.classList.add('push');
+  $('#panel-title').after(language);
   if (!panel.open) panel.showModal();
 }
 function mergeDialog() {
-  const strategy=blocked()?chip(selected.size?'存在冲突，无法合并':'请先选择文件','bad'):
-    chip(chosen().some(f=>f.conflict_status==='auto_mergeable')?'3-Way Safe Merge':'Fast-Forward','good');
-  modal('Merge 合并进论文',`<div class="row">${selection()} ${strategy}</div>
+  const strategy=blocked()?chip(selected.size?'blocked':'selectFiles','bad'):
+    chip(chosen().some(f=>f.conflict_status==='auto_mergeable')?'three-way':'fast-forward','good');
+  modal('merge',`<div class="row">${selection()} ${strategy}</div>
     <p class="meta gap">${esc(chosen().map(f=>f.path).join(', '))}</p>
-    ${selected.size<files.length?'<p class="warn">合并会结束此 PR，未选文件将跳过。</p>':''}
-    <label class="gap"><input name="version" type="radio" checked> 合并并同步最新快照（推荐，不产生多余版本号）</label>
-    <div class="meta">${detail.latest_snapshot?esc(detail.latest_snapshot):'暂无快照，默认只更新当前稿'}</div>
-    <label><input id="new-version" name="version" type="radio"> 合并并创建新版本快照</label>
-    <input type="text" id="label" placeholder="快照说明（可选）" hidden>
-    ${detail.has_latex?`<label><input type="checkbox" id="rebuild" checked> 合并后自动重编 ${esc(app.dataset.pdf)}（编译失败自动回滚）</label>`:''}
-    <div class="row gap">${btn('confirm','确认合并','class="primary" '+(blocked()?'disabled':''))}${btn('dismiss','取消')}</div>`);
+    ${selected.size<files.length?`<p class="warn">${label('partial')}</p>`:''}
+    <label class="gap"><input name="version" type="radio" checked> ${label('syncLatest')}</label>
+    <div class="meta">${detail.latest_snapshot?esc(detail.latest_snapshot):label('noSnapshot')}</div>
+    <label><input id="new-version" name="version" type="radio"> ${label('newSnapshot')}</label>
+    <input type="text" id="label" ${UI.attrs('placeholder','pr.snapshotLabel')} ${UI.attrs('aria-label','pr.snapshotLabel')} hidden>
+    ${detail.has_latex?`<label><input type="checkbox" id="rebuild" checked> ${label('autoBuild',{file:app.dataset.pdf})}</label>`:''}
+    <div class="row gap">${btn('confirm',label('confirmMerge'),'class="primary" '+(blocked()?'disabled':''))}
+      ${btn('dismiss',label('cancel'))}</div>`);
   all('[name=version]').forEach(el=>el.onchange=()=>$('#label').hidden=!$('#new-version').checked);
 }
 function logView(r) {
-  return r.log?`<details class="gap"><summary>LaTeX 编译日志</summary><pre>${esc(r.log)}</pre></details>`:'';
+  return r.log?`<details class="gap"><summary>${label('log')}</summary><pre>${esc(r.log)}</pre></details>`:'';
 }
 function alertReview(markup,tone='bad') {
   $('#alert').innerHTML=`<div class="notice gap ${tone}">${markup}</div>`;
@@ -7639,27 +8416,47 @@ async function decide(action) {
       await loadDetail();
       const paths=files.filter(f=>f.conflict_status==='conflict').map(f=>f.path);
       all('.card:has(.notice.bad)').forEach(el=>el.style.borderColor='var(--red)');
-      alertReview('合并状态已变化，请重新审阅。 '+esc(err.message)+' '+esc(paths.join(', ')));
+      alertReview(label('mergeChanged')+' '+esc(paths.join(', ')));
       return;
     }
     if (err.code===422 && err.result.rolled_back) {
       panel.close();
-      alertReview('<strong>合并失败，已自动回滚。原稿与 PDF 保持不变。</strong><p>'+esc(err.message)+'</p>'+logView(err.result));
+      alertReview('<strong>'+label('rollback')+'</strong><p>'+esc(err.message)+'</p>'+logView(err.result));
       return;
     }
     throw err;
   }
   await loadDetail();
   if (action==='send') {
-    const result=await request('/feedback',{...payload,base_url:location.origin});
-    modal('Changes Requested',`<p>将以下 Markdown 发给提交者</p><textarea id="feedback" rows="12" readonly></textarea>
-      ${btn('copy','复制 Copy','class="primary"')}`);
-    $('#feedback').value=result.markdown;
+    await loadFeedback(payload.note,true);
   } else {
     panel.close();
     $('#decision').scrollIntoView({block:'center'});
   }
 }
+
+async function loadFeedback(note,initial=false) {
+  const previous=initial?$('#note'):$('#feedback'), lang=UI.lang;
+  if (!initial) {
+    const copy=panel.querySelector('[data-do=copy]');
+    copy.disabled=true;
+    UI.set(copy,'pr.copy');
+    previous.value=UI.t('pr.loading');
+  }
+  const result=await request('/feedback',{note,base_url:location.origin,lang});
+  if (!previous?.isConnected || !panel.open) return;
+  if (UI.lang!==lang) return initial ? loadFeedback(note,true) : undefined;
+  if (initial) modal('changes_requested',`<p>${label('share')}</p>
+    <textarea id="feedback" rows="12" readonly aria-labelledby="panel-title"></textarea>
+    ${btn('copy',label('copy'),'class="primary"')}`);
+  $('#feedback').reviewNote=note;
+  $('#feedback').value=result.markdown;
+  panel.querySelector('[data-do=copy]').disabled=false;
+}
+UI.onChange(()=>{
+  const field=$('#feedback');
+  if (field && panel.open) loadFeedback(field.reviewNote).catch(err=>$('#panel-error').innerHTML=errorView(err));
+});
 
 let viewer=null, building=false;
 function stopViewer() {
@@ -7704,8 +8501,8 @@ async function showPDF(url) {
   function position() {
     if (!sheets.length) return;
     const page=atLine(readingLine());
-    const text=`P${page.page.pageNumber} / ${sheets.length} · ${Math.round(zoom*100)}%`;
-    if (counter.textContent!==text) counter.textContent=text;
+    const args={page:page.page.pageNumber,total:sheets.length,zoom:Math.round(zoom*100)};
+    if (counter.textContent!==UI.t('pr.page',args)) UI.set(counter,'pr.page',args);
   }
   function snapshot() {
     const line=readingLine(), sheet=atLine(line), rect=sheet.node.getBoundingClientRect();
@@ -7753,7 +8550,7 @@ async function showPDF(url) {
     sheet.node.append(canvas);
     sheet.job=sheet.page.render({canvasContext:canvas.getContext('2d'),viewport:sheet.view,transform:[scale,0,0,scale,0,0]});
     sheet.ready=sheet.job.promise.then(()=>canvas.dataset.rendered='true').catch(err=>{
-      if (!stopped && canvas.isConnected && err.name!=='RenderingCancelledException') sheet.node.textContent=err.message;
+      if (!stopped && canvas.isConnected && err.name!=='RenderingCancelledException') sheet.node.innerHTML=label('renderFailed')+' '+esc(err.message);
     });
     return sheet.ready;
   }
@@ -7793,41 +8590,42 @@ async function showPDF(url) {
     resize.observe(port);
     window.addEventListener('scroll',position,{passive:true});
     window.addEventListener('hashchange',followLink);
-  } catch(err) { if (!stopped) port.textContent=err.message; }
+  } catch(err) { if (!stopped) port.innerHTML=label('renderFailed')+' '+esc(err.message); }
 }
 function pdfTab() {
   flushPosition();
   restoringPosition=true;
   stopViewer();
   const red=tab==='redline', r=previews[tab];
-  const notice=red?'基于当前 live 稿与所选 PR 文件在独立沙盒中运行 latexdiff，不修改原稿':
-    '在独立沙盒中编译合并后的候选稿，不修改原稿';
+  const notice=label(red?'redlineNotice':'previewNotice');
   const disabled=blocked()||building||!active(pr);
-  const label=building?'编译中…':r?'重新构建':red?'生成红线 PDF':'生成预览 PDF';
+  const action=building?'building':r?'rebuild':red?'buildRedline':'buildPreview';
   $('#review').innerHTML=`<div class="notice info">${notice} · ${selection()}</div>
-    <div class="row gap">${btn('build',label,'class="primary" '+(disabled?'disabled':''))}
-      ${blocked()?'请返回 Files Changed 检查所选文件':!active(pr)?'仅待审 PR 可构建，历史差异请查看 Files Changed':''}
+    <div class="row gap">${btn('build',label(action),'class="primary" '+(disabled?'disabled':''))}
+      ${blocked()?label('checkFiles'):!active(pr)?label('inactive'):''}
       <div id="telemetry" class="row"></div></div><div id="build-result" role="status"></div>`;
   if (!r) return;
   remember({subset:selected.size<files.length ? {rev:pr.current_rev,paths:[...selected]} : null});
   const base=r.base_pages??'?', pages=r.pages??'?', delta=r.page_delta;
   const over=r.page_limit && r.pages>r.page_limit;
-  $('#telemetry').innerHTML=(red?chip(`原稿 ${base} 页 · 红线 ${pages} 页`,'info'):
-    chip(`${base}p → ${pages}p (Δ${delta>0?'+':''}${delta??'?'})${over?' · 上限 '+r.page_limit+'p':''}`,over?'bad':'good')+
-    chip(`Overfull hbox · ${r.overfull_count}`,r.overfull_count?'warn':'good')+
-    chip(`Undefined refs/cites · ${r.undefined_refs}/${r.undefined_cites}`,r.undefined_refs||r.undefined_cites?'bad':'good'))+
-    (r.cached?chip('Cached'):'');
+  $('#telemetry').innerHTML=(red?chip('redlinePages','info',{base,pages}):
+    `<span class="chip ${over?'bad':'good'}">${label('pages',{base,pages,delta:(delta>0?'+':'')+(delta??'?')})}${
+      over?' · '+label('limit',{count:r.page_limit}):''}</span>`+
+    chip('overfull',r.overfull_count?'warn':'good',{count:r.overfull_count})+
+    chip('undefined',r.undefined_refs||r.undefined_cites?'bad':'good',{refs:r.undefined_refs,cites:r.undefined_cites}))+
+    (r.cached?chip('cached'):'');
   $('#build-result').innerHTML=logView(r)+`<div class="row tools">
-    ${btn('fit','适应宽度')+btn('column','栏宽 185%')+btn('minus','−')+btn('plus','+')}
+    ${btn('fit',label('fit'))+btn('column',label('column'))}
+    ${btn('minus','−',UI.attrs('aria-label','pr.zoomOut'))+btn('plus','+',UI.attrs('aria-label','pr.zoomIn'))}
     <span id="page" class="meta"></span><a class="push" target="_blank" rel="noopener" href="${esc(r.pdf_url)}">PDF ↗</a></div>
-    <div class="pdf-port" id="sheets">加载 PDF…</div>`;
-  showPDF(r.pdf_url).catch(err=>toast(err.message));
+    <div class="pdf-port" id="sheets">${label('loadingPDF')}</div>`;
+  showPDF(r.pdf_url).catch(err=>toast(errorView(err)));
 }
 async function build() {
   const mode=tab, names=[...selected].sort(), rev=pr.current_rev;
   building=true;
   const button=$('[data-do=build]');
-  button.disabled=true; button.textContent='编译中…';
+  button.disabled=true; UI.set(button,'pr.building');
   let failure;
   try {
     const result=await request('/preview',{mode,force:!!previews[mode],selected_files:names});
@@ -7835,12 +8633,12 @@ async function build() {
       previews[mode]=result;
       outdated.delete(mode);
       markPreviews();
-    } else toast('所选文件或版本已发生变化，请重试');
+    } else toast(label('changed'));
   } catch(err) { failure=err; }
   finally { building=false; }
   if (tab==='files') return;
   pdfTab();
-  if (failure && tab===mode) $('#build-result').innerHTML=`<div class="notice bad gap">${esc(failure.message)}${logView(failure.result||{})}</div>`;
+  if (failure && tab===mode) $('#build-result').innerHTML=`<div class="notice bad gap">${label('buildFailed')} ${esc(failure.message)}${logView(failure.result||{})}</div>`;
 }
 
 document.addEventListener('click',async e=>{
@@ -7848,12 +8646,7 @@ document.addEventListener('click',async e=>{
   if (!b || b.disabled) return;
   const action=b.dataset.do, index=Number(b.dataset.index);
   const comment=detail?.comments[b.closest('[data-note]')?.dataset.note];
-  if (editing) {
-    drawer(false);
-    editing.input?.focus();
-    toast('请先保存或取消当前编辑');
-    return;
-  }
+  if (!['edit-block','edit-file','resolve-conflict'].includes(action) && !candidateAvailable()) return;
   try {
     switch (action) {
       case 'edit-block': case 'edit-file': case 'resolve-conflict':
@@ -7886,15 +8679,15 @@ document.addEventListener('click',async e=>{
       case 'save': case 'resolve': case 'delete': await saveNotes(action,comment); break;
       case 'merge': mergeDialog(); break;
       case 'changes':
-        modal('Request Changes 退回修改',`<textarea id="note" rows="5" placeholder="整体意见（可选）"></textarea>
-          ${btn('send','退回并生成反馈','class="request"')}`);
+        modal('request',`<textarea id="note" rows="5" ${UI.attrs('placeholder','pr.overall')} ${UI.attrs('aria-label','pr.overall')}></textarea>
+          ${btn('send',label('send'),'class="request"')}`);
         $('#note').value=pr.review_note||''; break;
-      case 'copy': await navigator.clipboard.writeText($('#feedback').value); b.textContent='已复制'; break;
+      case 'copy': await navigator.clipboard.writeText($('#feedback').value); UI.set(b,'pr.copied'); break;
       case 'dismiss': panel.close(); break;
       case 'confirm': case 'send': case 'close': case 'reopen': {
-        const label=b.textContent;
-        b.disabled=true; b.textContent='处理中…';
-        try { await decide(action); } finally { b.disabled=false; b.textContent=label; }
+        const actionLabel=b.firstElementChild, original=actionLabel.dataset.i18n;
+        b.disabled=true; UI.set(actionLabel,'pr.busy');
+        try { await decide(action); } finally { b.disabled=false; UI.set(actionLabel,original); }
         break;
       }
       case 'build': await build(); break;
@@ -7902,11 +8695,11 @@ document.addEventListener('click',async e=>{
         viewer?.zoom(action); break;
     }
   } catch(err) {
-    if (panel.open) $('#panel-error').textContent=err.message;
-    else toast(err.message);
+    if (panel.open) $('#panel-error').innerHTML=errorView(err);
+    else toast(errorView(err));
   }
 });
-(id?loadDetail():list()).catch(err=>app.innerHTML=`<div class="notice bad">${esc(err.message)}</div>`);
+(id?loadDetail():list()).catch(err=>app.innerHTML=`<div class="notice bad">${errorView(err)}</div>`);
 """
 
 
@@ -8057,7 +8850,8 @@ def pr_action(pr_id, action, data, match):
             raise ValueError("Invalid or inconsistent ETag")
         return pr_engine.save_pr_comments(*pair, data.get("comments"), expected)
     if action == "feedback":
-        md = pr_engine.export_review_feedback(*pair, data.get("note", ""), data.get("base_url", ""))
+        md = pr_engine.export_review_feedback(*pair, data.get("note", ""), data.get("base_url", ""),
+                                              lang=data.get("lang", "en"))
         return dict(ok=True, markdown=md)
     if action == "close":
         return pr_engine.close_pr(*pair, data.get("reason", ""))
@@ -8157,7 +8951,7 @@ class UnifiedHandler(BaseHTTPRequestHandler):
         if route == "/api/en/versions":
             return self._json(latex_versions())
         if route in ("/en", "/en/"):
-            return self._send_bytes(render_en_html(query).encode(), "text/html; charset=utf-8")
+            return self._send_bytes(render_en_html(query, self.headers.get("Accept-Language")).encode(), "text/html; charset=utf-8")
         path, filename, info = selected_pdf(query)
         if path is None:
             return self._json(dict(info, exists=False), 422)
@@ -8174,7 +8968,9 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             if self.command == "GET" and page:
                 if page[1]:
                     pr_engine.get_pr(WORKSPACE, page[1])
-                return self._send_bytes(render_pr_html(page[1]).encode(), "text/html; charset=utf-8")
+                markup = render_pr_html(page[1], query=parse_qs(parsed.query),
+                                        accept_language=self.headers.get("Accept-Language"))
+                return self._send_bytes(markup.encode(), "text/html; charset=utf-8")
             route = PR_ROUTE.fullmatch(parsed.path)
             if not route:
                 return self._error(404, "Unknown proposal route")
@@ -8233,6 +9029,7 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             return self._serve_pr(urlsplit(self.path))
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
+        language = self.headers.get("Accept-Language")
 
         if parsed.path in SOURCE_ROUTES:
             key = SOURCE_ROUTES[parsed.path]
@@ -8247,7 +9044,7 @@ class UnifiedHandler(BaseHTTPRequestHandler):
 
         if ((parsed.path in ("/en", "/en/") and not has_source()) or
                 (parsed.path in ("/pdf", "/pdf/") and not PDF_PATH)):
-            page = render_pr_html(unavailable=parsed.path.rstrip("/"))
+            page = render_pr_html(unavailable=parsed.path.rstrip("/"), query=qs, accept_language=language)
             return self._send_bytes(page.encode(), "text/html; charset=utf-8")
         if parsed.path.startswith("/api/pdf/") and not PDF_PATH:
             return self._error(404, "Configure --pdf or --paper-dir to view a PDF")
@@ -8257,11 +9054,11 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             if sources:
                 vs.append("live")
             base_v, target_v = markdown_pair(vs, sources, qs)
-            md_html = render_html(base_v, target_v, vs, sources=sources)
+            md_html = render_html(base_v, target_v, vs, sources=sources, query=qs, accept_language=language)
             self._send_bytes(md_html.encode("utf-8"), "text/html; charset=utf-8")
 
         elif parsed.path in ("/pdf", "/pdf/"):
-            body = render_pdf_html().encode("utf-8")
+            body = render_pdf_html(qs, language).encode("utf-8")
             self._send_bytes(body, "text/html; charset=utf-8")
 
         elif parsed.path in ("/en", "/en/", "/api/en/versions", "/api/pdf/meta", "/api/pdf/file"):
@@ -8310,7 +9107,7 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             if not can_rebuild():
                 return self._error(409, "Preview PDF cannot be rebuilt")
             if not BUILD_LOCK.acquire(blocking=False):
-                return self._error(409, "LaTeX 编译正在进行，请稍后再试")
+                return self._error(409, "A LaTeX build is in progress. Try again shortly.")
             try:
                 report = rebuild_live_pdf()
             except (OSError, ValueError) as exc:
@@ -8373,7 +9170,7 @@ class UnifiedHandler(BaseHTTPRequestHandler):
         try:
             with ANNOTATION_LOCK:
                 if expected and expected != etag(read_notes(path)):
-                    return self._error(412, "其他窗口已修改批注，请刷新后重试")
+                    return self._error(412, "Notes changed in another window. Refresh and try again.")
                 atomic_save(path, data)
         except OSError as exc:
             return self._error(500, str(exc))

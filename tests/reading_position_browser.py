@@ -107,6 +107,8 @@ def check_document(page, url, route):
 
     block.evaluate("el => scrollBy(0, el.getBoundingClientRect().top - 200)")
     block.locator(".edit-trigger").click()
+    if route == "/en":
+        page.locator(".tex-mode button").last.click()
     field = page.locator("div.edit-panel #source-input")
     field.fill(field.input_value() + " Revised.")
     with page.expect_navigation():
@@ -181,8 +183,8 @@ def main():
             for width, height in [(1440, 900), (390, 844)]:
                 for scheme in ("light", "dark"):
                     errors = []
-                    page = browser.new_page(viewport=dict(width=width, height=height), is_mobile=width == 390,
-                                            has_touch=width == 390, color_scheme=scheme)
+                    page = browser.new_page(locale="en-US", viewport=dict(width=width, height=height), is_mobile=width == 390,
+                                            has_touch=width == 390, color_scheme=scheme, device_scale_factor=2)
                     monitor(page, errors)
                     check_pdf(page, url)
                     # Force a conflicting persistent position on actual edit returns.

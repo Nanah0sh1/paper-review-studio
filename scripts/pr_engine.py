@@ -24,9 +24,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 if __package__:
-    from . import latex_diff as latex
+    from . import latex_diff as latex, ui_i18n
 else:
     import latex_diff as latex
+    import ui_i18n
 
 __all__ = [
     "create_pr", "update_pr", "get_pr", "list_prs", "check_pr_conflicts", "get_pr_source", "edit_pr",
@@ -234,7 +235,7 @@ def _stats(groups):
                 deleted=sum(j - i for _, i, j, _, _ in edited), hunks=len(groups))
 
 
-def _submit(root, paper_dir, folder, meta, files, note, *, rebase=None):
+def _submit(root, paper_dir, folder, meta, files, note, *, rebase=None, manual_file=None):
     paper = Path(paper_dir).resolve(strict=True)
     if not paper.is_dir() or not isinstance(files, dict) or not files:
         raise ValueError("Expected a paper directory and a nonempty files mapping")
@@ -282,6 +283,9 @@ def _submit(root, paper_dir, folder, meta, files, note, *, rebase=None):
     meta.update(status="open", current_rev=rev, updated_at=now, files=entries)
     meta["revisions"].append(dict(rev=rev, created_at=now, note=note, files=list(entries),
                                   **latex._totals(entries.values())))
+    if manual_file is not None:
+        # Retain the API note verbatim while distinguishing it from a reviewer's own note.
+        meta["revisions"][-1]["manual_file"] = manual_file
     # Preserve references and macro expansions for historical rendering, even
     # when unrelated chapters or the entry point later disappear.
     if any(f["kind"] == "latex" for f in entries.values()):
@@ -566,7 +570,8 @@ def edit_pr(workspace, paper_dir, pr_id, *, file, expected_rev, expected_etag, m
                 raise ValueError("No changes to save")
             try:
                 pr = _submit(root, paper, folder, meta, {name: content},
-                             note.strip() or f"Manual edit: {name}", rebase=rebase)
+                             note.strip() or f"Manual edit: {name}", rebase=rebase,
+                             manual_file=None if note.strip() else name)
             except _SourceChanged:
                 return conflict("Live file changed during resolution")
         return dict(ok=True, pr=pr, removed_file=name not in pr["files"])
@@ -1123,17 +1128,20 @@ def save_pr_comments(workspace, pr_id, comments, expected_etag=None):
         return dict(ok=True, comments=saved, etag=_server().etag(data))
 
 
-def export_review_feedback(workspace, pr_id, note="", base_url=""):
+def export_review_feedback(workspace, pr_id, note="", base_url="", lang="en"):
     """Render open comments in source order and a shell-quoted resubmission command."""
+    def tr(key, **params):
+        return ui_i18n.translate("zh" if lang == "zh" else "en", "pr." + key, **params)
+
     with _store(workspace) as root:
         folder, meta = _load(root, pr_id)
         comments = _comments(folder)["comments"]
     rev = meta["current_rev"]
-    out = [f"# PR #{meta['number']} — {meta['title']}", "", f"Revision {rev}"]
+    out = [f"# PR #{meta['number']} — {meta['title']}", "", tr("revision", number=rev)]
     if base_url:
         out.append(f"{base_url.rstrip('/')}/prs/{pr_id}")
     if note:
-        out.extend(["", "## Reviewer note", "", note])
+        out.extend(["", "## " + tr("reviewerNote"), "", note])
     last = None
     for c in sorted(comments, key=lambda x: (x["file"], x["start_line"] or x["line"] or 0)):
         if c["status"] != "open":
@@ -1142,17 +1150,16 @@ def export_review_feedback(workspace, pr_id, note="", base_url=""):
             last = c["file"]
             out.extend(["", f"## `{last}`"])
         start = c["start_line"] or c["line"]
-        location = f"L{start}" if start else "File"
+        location = f"L{start}" if start else tr("file")
+        side = tr(c["side"]) if c["side"] in ("left", "right") else c["side"]
         if c["end_line"] and c["end_line"] != start:
             location += f"–L{c['end_line']}"
-        out.extend(["", f"**{location} ({c['side']}) · {c['author']}**", ""])
+        out.extend(["", f"**{location} ({side}) · {c['author']}**", ""])
         if c["quote"]:
             out.extend(["> " + c["quote"].replace("\n", "\n> "), ""])
         out.append(c["body"])
     command = shlex.join(["python3", "scripts/submit_pr.py", "--pr", pr_id,
                           "--workspace", str(workspace), "--stdin-json"])
-    out.extend(["", f"## Submit revision {rev + 1}", "",
-                "Address the open comments. Leave live sources untouched.",
-                "Supply a JSON object on stdin with a `files` map of full texts or null for deletions.",
+    out.extend(["", "## " + tr("submit", number=rev + 1), "", tr("instructions"), tr("payload"),
                 "", "```sh", command, "```", ""])
     return "\n".join(out)

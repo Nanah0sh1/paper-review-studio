@@ -182,7 +182,7 @@ def run(pw, base, route, width, height, scheme):
     with tempfile.TemporaryDirectory() as profile:
         for mode in ("rendered", "source", "redline", "preview", None):
             context = pw.chromium.launch_persistent_context(
-                profile, channel="chrome", viewport=dict(width=width, height=height),
+                profile, channel="chrome", locale="en-US", viewport=dict(width=width, height=height),
                 is_mobile=mobile, has_touch=mobile, color_scheme=scheme, device_scale_factor=2)
             try:
                 page = context.pages[0]

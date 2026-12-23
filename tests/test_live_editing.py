@@ -134,13 +134,14 @@ class EditingTests(unittest.TestCase):
         def check(route, base, target):
             handler = object.__new__(server.UnifiedHandler)
             handler.path = route
+            handler.headers = {}
             with patch.object(handler, "_local_request", return_value=True), \
                     patch.object(handler, "_send_bytes") as send:
                 handler.do_GET()
             page = send.call_args.args[0].decode()
             for key, version in [("base", base), ("target", target)]:
                 options = re.search(f'<select[^>]*id="sel-{key}"[^>]*>(.*?)</select>', page, re.S)
-                self.assertIn(f'<option value="{version}" selected>', options[1])
+                self.assertRegex(options[1], rf'<option value="{re.escape(version)}" selected(?:\s[^>]*)?>')
 
         for route, path, key, prefix in [("/en", self.tex, "section", "en-"), ("/", self.md, "chapter", "")]:
             a, b = prefix + "v1", prefix + "v2"

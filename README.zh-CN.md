@@ -33,6 +33,7 @@ paper-review-studio/
 │   ├── init_workspace.py         # 扫描论文目录，生成 review_config.json 与初始 v1 快照
 │   ├── snapshot_version.py       # 为当前 Markdown 稿件打 vN 快照并归档已处理批注
 │   ├── review_server.py          # 本地四视图审阅服务（Markdown / LaTeX / PDF / PRs）
+│   ├── ui_i18n.py                # 英文与简体中文界面文案和语言切换
 │   ├── submit_pr.py              # 按用户显式要求提交或更新本地改稿 PR 的 CLI
 │   ├── pr_engine.py              # PR 存储、三方冲突检测、沙盒红线/预览 PDF、手动编辑与安全合并引擎
 │   ├── latex_diff.py             # LaTeX 版本快照、分章逐词 Diff 与 latexdiff 红线 PDF 构建
@@ -100,6 +101,8 @@ python3 scripts/export_pdf.py \
 ### 接入 LaTeX 稿件或已有 PDF
 
 初始化新工作区时可在 `init_workspace.py` 追加 `--paper-dir ./tex --page-limit 13`（均为可选参数），也可直接在 `review_config.json` 中配置 `paper_dir`、`venue`、`page_limit` 与 `public_url`（相对路径以工作区目录为基准；只有设置了 `page_limit` 时 PDF 视图才会显示页数上限提示）。
+
+在 `review_config.json` 中设置 `"language": "auto"`、`"en"` 或 `"zh"`。省略或无效时自动跟随浏览器语言。点击主题按钮旁的 **中 / EN** 即可切换，手机上可在 **⋯** 菜单中找到。浏览器会记住选择，并在所有视图和标签页间同步。链接中的 `?lang=en` 或 `?lang=zh` 优先级最高，仅对当前页面生效。正文、自定义标签和批注内容保持原样。
 
 顶部默认四个标签页为 **Markdown | LaTeX | PDF | PRs**。如需自定义标签名称及浏览器标题，可在 `review_config.json` 中配置：
 
@@ -175,7 +178,7 @@ python3 scripts/submit_pr.py \
 - 打开 `/prs/<id>`（如 `/prs/pr-001`）进入 GitHub 风格审阅页：
   - **Files Changed**：支持 **渲染逐词 Diff**（含离线 KaTeX）与 **源码行号 Unified Diff** 切换，`[` / `]` 跳转变更；手机端可通过 `☰` 抽屉选文件；可在任意渲染段落或源码行上添加、解决/重开评审批注。
   - **退回修改（Request Changes）**：点击后将 PR 标为待修改，并汇总未解决批注与 `submit_pr.py --pr <id>` 续传命令，点击 **复制** 即可发回原 Agent。
-  - **手动编辑 PR**：在 `Open` / `Changes Requested` 状态的 PR 中，可直接点击渲染段落旁的 **「编辑」** 或文件顶栏的 **「编辑整文件」**（覆盖 `.tex` / `.bib` / `.md`），用 `⌘/Ctrl+Enter` 保存为新修订（保留原作者信息，绝不改动正式 `paper/`），用 `Shift+⌘/Ctrl+Enter` 保存并立即重编沙盒红线 PDF；遇并发修改（HTTP `409` / `412`）时保留草稿并支持对比最新版。
+  - **手动编辑 PR**：在 `Open` / `Changes Requested` 状态的 PR 中，双击段落文字直接原位编辑，也可点 **「编辑」**。双击源码中未删除的行会打开 **「编辑整文件」** 并定位到该行。用 `⌘/Ctrl+Enter` 保存为新修订（保留原作者信息，绝不改动正式 `paper/`），用 `Shift+⌘/Ctrl+Enter` 保存并立即重编沙盒红线 PDF；遇并发修改（HTTP `409` / `412`）时保留草稿并支持对比最新版。
   - **冲突解决**：若目标文件在 PR 打开后被其他改稿修改且存在重叠行冲突，可点击 **「解决冲突并编辑」** 直接在编辑器内处理三方冲突标记并刷新该文件的 PR 基线，无需改动正式稿件。
 
 #### 3. 沙盒红线 PDF、预览 PDF 与安全合并
@@ -191,14 +194,16 @@ python3 scripts/submit_pr.py \
 - `GET /api/prs/<id>/source?file=<path>`、`POST /api/prs/<id>/edit`（支持 `mode`: `block` / `file` / `resolve_conflict`，校验 `expected_rev` 与 `expected_etag`，支持可选 `rebuild_preview`）
 - `POST /api/prs/<id>/preview`、`GET /api/prs/<id>/pdf`
 - `POST /api/prs/<id>/merge`（支持 `selected_files`、`expected_rev`、`sync_latest`、`create_snapshot`、`rebuild_pdf`；冲突返回 `409`，编译失败回滚返回 `422`）
-- `POST /api/prs/<id>/request-changes`、`POST /api/prs/<id>/feedback`、`POST /api/prs/<id>/close`、`POST /api/prs/<id>/reopen`
+- `POST /api/prs/<id>/request-changes`、`POST /api/prs/<id>/feedback`（可选 `"lang": "en"` 或 `"lang": "zh"`，默认英文）、`POST /api/prs/<id>/close`、`POST /api/prs/<id>/reopen`
 - `GET / POST /api/prs/<id>/comments`（带 `If-Match` / `expected_etag` `412` 并发保护）
 
 ---
 
 ### 在线编辑正式稿件（`/` 与 `/en`）
 
-悬停在任意段落点击 **「编辑」**，或点击顶栏 **「编辑整章」**（`/`）/ **「编辑整节 .tex」**（`/en`）即可直接编辑当前正式稿件：
+双击段落文字直接原位编辑，也可以点 **「编辑」**。并排模式保留左侧原文，拖选文字仍可批注。要编辑整个文件，请点 **「编辑整章」**（`/`）或 **「编辑整节 .tex」**（`/en`）。
+
+在 `/en` 和可编辑的 PR 中，普通 LaTeX 段落默认用 **可视化** 模式。直接输入 `15%` 即可，保存时会自动转义。引用、交叉引用、行内公式和宏显示为锁定的标签，双击标签可切到 **源码** 并选中原文。编辑器会记住模式偏好。复杂结构和整文件始终用源码编辑。
 
 - `⌘/Ctrl+Enter` 保存，`Esc` 取消；在 `/en` 中按 `Shift+⌘/Ctrl+Enter` 可 **保存并重编 PDF**（编译失败时保留已保存源码与上一版可用 PDF，并在编辑器内展示日志）。
 - 保存后同时更新正式稿件与当前最新快照，历史快照始终保持只读；如需保留旧版请先点击 **保存快照**。
@@ -218,6 +223,7 @@ python3 -m unittest discover -s tests -v
 如本机已安装 Chrome、Node.js、TeX Live、`latexdiff` 与 `pdfinfo`，还可运行独立隔离的浏览器端到端回归测试（测试会自动使用临时目录并关闭临时端口）：
 
 ```bash
+uv run --with playwright tests/i18n_browser.py
 uv run --with playwright tests/pr_workflow_browser.py
 uv run --with playwright tests/pr_edit_browser.py
 uv run --with playwright tests/pr_position_browser.py
