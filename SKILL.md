@@ -81,14 +81,11 @@ python3 scripts/latex_diff.py redline --workspace <workspace> --base en-v1 --tar
 
 ### Optional agent PR review
 
-**Create or update a PR only on explicit request.** A critique, a wording question, approval of a sentence or “leave the files alone” does not authorize submission. Never merge without separate permission. During PR review, keep the live manuscript and its snapshots untouched. The live editing and snapshot steps below apply only to a direct editing workflow.
+**Create or update a PR only on explicit request.** General review, drafting or editing requests do not authorize PR submission, and merging always requires separate confirmation. While a PR is open, leave live manuscript files and snapshots untouched.
 
-Follow the [recommended workflow](./README.md#recommended-workflow) for sentence-level review.
-
-1. **Discuss first.** Quote the disputed sentence and explain the specific problem. Check the cited passage or the numerator and denominator against the evidence. If you cannot verify them, say so. Offer the smallest useful rewrite alongside the original. Treat “why did you change this?” as a request for reasons. Once the author has chosen PR review, offer a specific action such as “Replace only this phrase in the introduction and update the same PR.” Show the replacement first. If chat supports buttons, make that an optional button and leave room for discussion.
-2. **Coordinate the edit.** Keep parallel reviewers read-only. Assign one writer per shared file. Check related passages, tables and bibliography entries, but flag changes outside the agreed scope for the author.
-3. **Revise the same PR when asked.** Read the latest candidate for each affected file via `GET /api/prs/<id>/source?file=<path>`. For a file newly entering the PR, start from the current live text. Match the quoted passage in context and preserve intervening edits. Submit only the affected files as complete texts. If another session may write concurrently, read all candidates at the same revision. Send that number as `expected_rev` to the HTTP `update` endpoint and reconcile stale text before retrying. The CLI does not check an expected revision.
-4. **Report the actual result.** Return the same review link, the revision number from the response and the exact wording or location that changed. Keep the PR summary current when its scope changes. Ask the author to refresh that tab. Do not predict the next revision number or create a manuscript snapshot for each edit.
+1. **Keep changes scoped.** When updating an existing PR, read the latest candidate text via `GET /api/prs/<id>/source?file=<path>` (or live text for a file newly entering the PR) so you preserve any manual web edits already made inside the PR. Submit only the affected files.
+2. **Coordinate concurrent writes.** Keep parallel reviewers read-only and avoid simultaneous edits to shared files such as `references.bib`. If another session may update the same PR concurrently, pass `expected_rev` to the HTTP `update` endpoint and reconcile stale revisions before retrying.
+3. **Report the link and revision.** After creating or updating a PR, return the review URL, the resulting revision number and a brief summary of what changed. Keep the PR summary up to date if the scope changes significantly.
 
 #### Submission and review controls
 

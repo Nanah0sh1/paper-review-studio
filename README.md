@@ -8,39 +8,28 @@ Use it as an agent skill or run the four views (**Markdown · LaTeX · PDF · PR
 
 ## Recommended Workflow
 
-Keep **Agent Chat** and **Paper Review Studio** side by side. In chat, ask “Does the evidence support this claim?” In Studio, read the revised sentence in context.
+Keep **Agent Chat** and **Paper Review Studio** side by side: iterate on arguments and wording in chat, and inspect the actual diff, context and PDF layout in the browser.
 
-**Start with a read-only critique.** “Read this as a reviewer. Which claim would you challenge? Quote the sentence and show me the evidence. Draft alternatives here. Leave the files alone.” If you want a blind second opinion, give another reviewer the same passage without the first verdict.
-
-**PRs are opt-in.** Agents must wait for an explicit request to create or update a PR. Neither “draft this” nor “leave the files alone” authorizes submission. Merging needs separate approval.
+**PRs are opt-in.** Agents create or update a PR only when you explicitly ask, and merging always requires your confirmation.
 
 ### Polish a paper in one PR
 
 ```mermaid
 flowchart TD
-  A["Discuss the critique in chat"] -->|"Request one PR"| B["Read the diff in Studio"]
-  B -->|"Quote a phrase"| C["Settle the wording in chat"]
-  C -->|"Ask to revise this PR"| B
+  A["Discuss edits in agent chat"] -->|"Request a PR"| B["Review diff in Studio"]
+  B -->|"Refine wording or leave notes"| C["Iterate in chat or edit in place"]
+  C -->|"Update the same PR"| B
   B -->|"Text settled"| D["Check Redline and Preview PDFs"]
-  D -->|"Author approves"| E["Merge once"]
+  D -->|"Approve"| E["Merge once"]
 ```
 
-1. **[Open one proposal](#review-an-agent-proposal).** “Submit the agreed edits as one Studio PR. Leave `paper/` untouched.” Keep the returned link open, for example `/prs/pr-001`. Even after dozens of revisions, you’ll have one review link and no extra manuscript snapshots.
-2. **Read in context.** In **Files Changed**, press `[` and `]` to step through the word-level diff. Read the sentences on either side. Switch to **Source** for line numbers, citations or equations. Take just the disputed phrase back to chat.
-
-   > **Author** — “Most students preferred the new format.” Did we count all students or only those who replied? Check the table.
-   >
-   > **Agent** — Only respondents. I’d write “The majority of students who responded to the survey expressed a preference for the new format.”
-   >
-   > **Author** — Keep my sentence. Replace “students” with “respondents” in the introduction only. Update the same PR.
-
-   If chat offers an **Update this PR** button, check the exact replacement and scope before choosing it. You can keep discussing the wording without submitting anything.
-
-3. **Refresh the same tab.** Check the revision number against the agent’s reply. Does the sentence now read “Most respondents preferred the new format”?
-   - For a tiny fix, double-click the paragraph **inside the PR**. Saving creates a revision and leaves the manuscript untouched.
-   - For several issues, leave inline notes. Use **Request Changes** to generate feedback, then **Copy feedback**. Paste it into chat and ask the agent to update this PR.
-4. **Check related passages.** Does the discussion still say “students”? Do the table and the prose use the same denominator? Check the cited passages before carrying the wording into related work. Reviewers can work in parallel. Assign one writer per shared file, especially `references.bib`, and start every update from the latest PR text, including any manual edits.
-5. **Check the layout and merge once.** For LaTeX, build **Redline PDF** in the PR sandbox to see the changes on the page. Use **Preview PDF** to check the clean layout, page limit, overflow and unresolved references. Rebuild both after a last-minute edit. Confirm the revision and file selection before **Merge**. Merging a subset ends the PR and skips the rest.
+1. **[Open one PR](#review-an-agent-proposal).** Ask your agent to submit agreed edits as a Studio PR without touching `paper/`. Keep the returned link open (e.g., `/prs/pr-001`) across revisions instead of creating a new snapshot for every small pass.
+2. **Read changes in context.** In **Files Changed**, press `[` and `]` to step through the word-level diff, or switch to **Source** for line numbers, citations and equations.
+3. **Refine in chat or directly in the PR.**
+   - Discuss larger rewrites in chat and ask the agent to update the same PR, then refresh the tab (your reading position stays put).
+   - For small wording fixes, double-click any paragraph **inside the PR** to edit in place—LaTeX opens in **Visual** mode by default so ordinary text like `15%` escapes automatically while citations, references and math stay locked as chips.
+   - For batched feedback, leave inline notes, click **Request Changes → Copy feedback**, and paste it back into chat.
+4. **Verify layout and merge once.** For LaTeX projects, build **Redline PDF** and **Preview PDF** in the PR sandbox to check page limits, overflow and unresolved references. Confirm the selected files and click **Merge** (three-way merge preserves non-overlapping live edits, and compile failures roll back automatically).
 
 ### Edit a live draft directly
 
