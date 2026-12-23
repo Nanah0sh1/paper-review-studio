@@ -9,7 +9,7 @@ description: >-
 
 # Paper Review Studio
 
-The v2 studio combines chapter-based review with a local Markdown, LaTeX and PDF interface.
+The studio combines chapter-based review with four local views for Markdown, LaTeX, PDF and PRs.
 
 ## Prerequisites & Bundled Tools
 
@@ -81,12 +81,21 @@ python3 scripts/latex_diff.py redline --workspace <workspace> --base en-v1 --tar
 
 ### Optional agent PR review
 
-**Agents must submit or revise a PR only when the user explicitly asks for a PR or a review proposal. Never submit unsolicited PRs by default.** A routine request to review or edit a manuscript does not authorize a PR. Do not merge for the user without permission.
+**Create or update a PR only on explicit request.** A critique, a wording question, approval of a sentence or “leave the files alone” does not authorize submission. Never merge without separate permission. During PR review, keep the live manuscript and its snapshots untouched. The live editing and snapshot steps below apply only to a direct editing workflow.
+
+Follow the [recommended workflow](./README.md#recommended-workflow) for sentence-level review.
+
+1. **Discuss first.** Quote the disputed sentence and explain the specific problem. Check the cited passage or the numerator and denominator against the evidence. If you cannot verify them, say so. Offer the smallest useful rewrite alongside the original. Treat “why did you change this?” as a request for reasons. Once the author has chosen PR review, offer a specific action such as “Replace only this phrase in the introduction and update the same PR.” Show the replacement first. If chat supports buttons, make that an optional button and leave room for discussion.
+2. **Coordinate the edit.** Keep parallel reviewers read-only. Assign one writer per shared file. Check related passages, tables and bibliography entries, but flag changes outside the agreed scope for the author.
+3. **Revise the same PR when asked.** Read the latest candidate for each affected file via `GET /api/prs/<id>/source?file=<path>`. For a file newly entering the PR, start from the current live text. Match the quoted passage in context and preserve intervening edits. Submit only the affected files as complete texts. If another session may write concurrently, read all candidates at the same revision. Send that number as `expected_rev` to the HTTP `update` endpoint and reconcile stale text before retrying. The CLI does not check an expected revision.
+4. **Report the actual result.** Return the same review link, the revision number from the response and the exact wording or location that changed. Keep the PR summary current when its scope changes. Ask the author to refresh that tab. Do not predict the next revision number or create a manuscript snapshot for each edit.
+
+#### Submission and review controls
 
 - Keep candidate texts outside the live manuscript. Run `python3 scripts/submit_pr.py --workspace <workspace> --paper-dir <live-root> --title "Clarify wording" --file chapter.md=<candidate-file>`. Use the server's `paper_dir`, or its `source_dir` for Markdown-only review. The CLI also accepts `--patch` or `--stdin-json` with a `files` map of complete texts and `null` deletions.
-- Return the local `/prs/<id>` link. The user can filter `/prs`, compare rendered or numbered source diffs, add inline notes and request changes. Copy the feedback Markdown, address open comments and use `scripts/submit_pr.py --pr <id>` with the same workspace and source root to revise the existing proposal.
+- On `/prs/<id>`, the author can quote a phrase directly in chat or use **Request Changes** and **Copy feedback** for multiple notes. For an authorized CLI update, use `scripts/submit_pr.py --pr <id>` with the same workspace and source root. Add a short `--note` describing this revision. Omitted files keep their current proposals.
 - On an active PR, double-click paragraph text or tap **Edit** to edit in place. Double-click a non-deleted source line to open **Edit File** at that line. **Resolve Conflict** opens the three-way text. Remove the markers and save to rebase that file against the checked live version. Each save records a revision and optional note, preserves the submitting author and leaves live files untouched until **Merge**. On a stale save, compare the retained draft with the latest candidate.
-- For trusted LaTeX projects, build the selected files in the Redline PDF or Preview PDF sandbox. **Shift+⌘/Ctrl+Enter** in a PR editor saves and rebuilds the sandbox redline. Inspect page limits, unresolved references and the log. These previews leave the live manuscript unchanged.
+- For trusted LaTeX projects, inspect changes in **Redline PDF** and check the clean **Preview PDF** against the page limit. Check overflow and unresolved references. Rebuild both sandbox PDFs for the final revision and file selection. **Shift+⌘/Ctrl+Enter** in a PR editor saves and rebuilds the sandbox redline.
 - Merge preserves disjoint edits via a three-way merge and blocks overlapping edits. A selective merge finishes the proposal and lists skipped files. The default synchronizes the latest snapshot. Choose a new snapshot to keep the prior version intact. With automatic PDF rebuild enabled, compile failure rolls back the merge. Recheck conflicts after HTTP 409 and reconcile stale comments after HTTP 412.
 - See the [CLI examples and HTTP contract](./README.md#review-an-agent-proposal) for revision payloads and verification.
 
@@ -94,8 +103,8 @@ python3 scripts/latex_diff.py redline --workspace <workspace> --base en-v1 --tar
 
 - On `/en` and active PRs, eligible LaTeX paragraphs default to **Visual**. Type ordinary text such as `15%` directly. Double-click a locked citation, reference, math or macro chip to select its source in **Source**. The editor remembers the mode and uses source for complex blocks and whole files.
 
-- Double-click paragraph text to edit in place or tap **Edit**. Drag to annotate. Use the chapter or section header for a full source file. **⌘/Ctrl+Enter** saves to the live draft and **Esc** cancels. When starting from a snapshot, check the comparison hint. If a block moved or changed and cannot be matched uniquely, locate it in the full live file.
-- Web saves also update the edited file in the latest snapshot. Create a new snapshot before editing to preserve the current one. Earlier snapshots are read-only. On `/`, use **Save Snapshot** to capture the live Markdown chapters as the next version. On HTTP 412, keep the editor open and merge the draft with the latest disk text before saving again.
+- On `/` or `/en`, double-click paragraph text to edit in place or tap **Edit**. Drag to annotate. Use the chapter or section header for a full source file. **⌘/Ctrl+Enter** saves to the live draft and **Esc** cancels. When starting from a snapshot, check the comparison hint. If a block moved or changed and cannot be matched uniquely, locate it in the full live file.
+- Saves on `/` and `/en` also update the edited file in the latest snapshot. Create a new snapshot before editing to preserve the current one. Earlier snapshots are read-only. On `/`, use **Save Snapshot** to capture the live Markdown chapters as the next version. On HTTP 412, keep the editor open and merge the draft with the latest disk text before saving again.
 - On `/en`, **Shift+⌘/Ctrl+Enter** saves and compiles. If the build fails, the source is already saved and the previous PDF remains available. Correct the error in the open editor, rebuild, then check the clean PDF and redline links.
 
 ### Stage 1: Partitioned Parallel PC Review (Pass 1 — Structure & Venue Fit)
@@ -105,7 +114,7 @@ Read `review_config.json` to see the `part1`..`part4` chapter grouping (typicall
 1. Launch **one dedicated read-only reviewer agent per part in parallel** (prefer Paseo `create_agent` with a high-reasoning model, or `invoke_subagent`).
 2. Keep each reviewer's conversation ID mapped to its part (`part1` → agent A, `part2` → agent B, etc.) so later annotation rounds **reuse the same persistent reviewer** with full chapter context.
 3. Use **Prompt Template 1 (Section PC Critique)** from [references/review-prompts.md](./references/review-prompts.md). Instruct reviewers to benchmark against real accepted papers from the target venue, stay strictly read-only, and return concrete line-referenced edits.
-4. Wait reactively for all reviewers to complete (do not poll in a loop). Synthesize their findings cleanly by chapter, get user approval on major structural changes, apply edits to the live manuscript files, and snapshot `v2`:
+4. Wait for reviewers to finish without polling. Group their findings by chapter and discuss disputed claims with the author. For critique alone, stop at recommendations. For an explicitly requested PR, follow [Optional agent PR review](#optional-agent-pr-review) throughout the remaining passes. If the author requests live edits, apply the agreed changes and snapshot `v2`.
 
 ```bash
 python3 <skill-dir>/scripts/snapshot_version.py \
@@ -126,7 +135,7 @@ python3 <skill-dir>/scripts/snapshot_version.py \
    - Separate items into:
      - **Unanimous accepts** (reviewer fully agrees with author) — ready to apply immediately.
      - **Compromises / Risk trade-offs** (reviewer flags a concrete PC objection) — present clearly to the user for a final call.
-4. Apply approved edits to the live manuscript files, run consistency checks (e.g. BibTeX citation verification, cross-section metric parity), and snapshot the next version while archiving handled annotations:
+4. Check citation keys and metric definitions across chapters. For a PR, keep approved revisions in that proposal. For direct editing, apply approved changes to the live files and snapshot the next version while archiving handled annotations.
 
 ```bash
 python3 <skill-dir>/scripts/snapshot_version.py \
@@ -146,7 +155,7 @@ Once structure and claims are locked, run two fast, targeted parallel sweeps acr
 1. **Anti-Hyperbole & Objective Tone Audit** — use **Prompt Template 3** from [references/review-prompts.md](./references/review-prompts.md) to strip exaggerated modifiers, unsupported degree adverbs, dramatic verbs, and subjective self-praise while preserving rigorous technical qualifiers.
 2. **Venue Idiom, Terminology & Grammar Audit** — use **Prompt Template 4** from [references/review-prompts.md](./references/review-prompts.md) to eliminate cross-discipline loanwords (e.g. medical RCT terms in systems security), translationese, verb-object mismatches, logical circularities, and terminology drift across chapters.
 
-After applying each sweep, run an automated regex check across all chapters to verify **zero residual banned/drifted terms** and **zero missing BibTeX keys**, then snapshot a new version (`v5`, `v6`, ...).
+After applying each sweep, run an automated regex check across all chapters to verify **zero residual banned/drifted terms** and **zero missing BibTeX keys**, then snapshot a new version only in the live editing workflow.
 
 ---
 
@@ -176,7 +185,7 @@ python3 <skill-dir>/scripts/export_pdf.py \
 
 ## Core Discipline Rules
 
-- **Keep historical snapshots read-only.** Let the server synchronize web edits to the latest snapshot. Capture external revisions as new versions.
+- **Keep historical snapshots read-only.** Let the server synchronize live web edits to the latest snapshot. Capture external revisions as new versions.
 - **Keep section reviewers strictly read-only** — only the coordinator edits live manuscript files, preventing merge conflicts and preserving cross-chapter consistency.
 - **No-prior rule for second opinions** — when consulting an outside model, provide raw manuscript text and the design question without leaking prior conclusions.
 - **Archive handled Markdown annotations** with `--archive-annotations`. LaTeX and PDF notes remain in their own files.

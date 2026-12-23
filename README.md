@@ -2,44 +2,49 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-> **In short:** A local, offline review studio built for human–AI academic paper writing. Instead of reading raw diffs in a chat window or letting agents overwrite your manuscript directly, you can compare Markdown drafts and LaTeX sources word-by-word, annotate or edit inline, inspect `latexdiff` redline PDFs and page limits, and review GitHub-style agent PRs in one browser workspace (desktop & mobile)—merging changes into your paper only when you approve them.
+Paper Review Studio is a local workspace for reviewing academic papers with AI agents. Compare Markdown and LaTeX drafts word by word, annotate PDFs and review proposed edits before they reach the manuscript.
 
-Packaged as both a reusable agent skill and a four-view local review server (**Markdown · LaTeX · PDF · PRs**) with chapter-level version history, offline KaTeX/PDF.js rendering, EN/ZH interface switching, and margin notes.
+Use it as an agent skill or run the four views (**Markdown · LaTeX · PDF · PRs**) in a desktop or mobile browser. KaTeX and PDF.js work offline. The interface supports English and Simplified Chinese.
 
-## Recommended Workflow: Chat to Write, Studio to Review
+## Recommended Workflow
 
-Most manuscript revisions happen inside your AI agent chat (Antigravity, Claude Code, Codex, Paseo, etc.)—discussing structure, running parallel section reviews, or rewriting drafts. Paper Review Studio sits alongside that chat so you never have to audit long diffs or check LaTeX layout inside a terminal or chat box.
+Keep **Agent Chat** and **Paper Review Studio** side by side. In chat, ask “Does the evidence support this claim?” In Studio, read the revised sentence in context.
+
+**Start with a read-only critique.** “Read this as a reviewer. Which claim would you challenge? Quote the sentence and show me the evidence. Draft alternatives here. Leave the files alone.” If you want a blind second opinion, give another reviewer the same passage without the first verdict.
+
+**PRs are opt-in.** Agents must wait for an explicit request to create or update a PR. Neither “draft this” nor “leave the files alone” authorizes submission. Merging needs separate approval.
+
+### Polish a paper in one PR
 
 ```mermaid
-flowchart LR
-  C["1. AI Agent Chat<br/>Review, rewrite, polish"] -->|"Direct edit + snapshot"| V["2A. Studio Diff & PDF<br/>/ · /en · /pdf"]
-  C -->|"Explicit PR (no live write)"| P["2B. Studio PR Review<br/>/prs/pr-001"]
-  V -->|"Double-click tiny fixes<br/>or leave margin notes"| F["3. Back to Agent Chat<br/>Read notes & iterate"]
-  P -->|"Diff + double-click Visual edit<br/>+ sandbox Redline PDF"| D{"Approve?"}
-  D -->|"Merge (3-way + auto rollback)"| V
-  D -->|"Request Changes → Copy"| C
-  F --> C
+flowchart TD
+  A["Discuss the critique in chat"] -->|"Request one PR"| B["Read the diff in Studio"]
+  B -->|"Quote a phrase"| C["Settle the wording in chat"]
+  C -->|"Ask to revise this PR"| B
+  B -->|"Text settled"| D["Check Redline and Preview PDFs"]
+  D -->|"Author approves"| E["Merge once"]
 ```
 
-Use whichever loop matches the risk of the current pass:
+1. **[Open one proposal](#review-an-agent-proposal).** “Submit the agreed edits as one Studio PR. Leave `paper/` untouched.” Keep the returned link open, for example `/prs/pr-001`. Even after dozens of revisions, you’ll have one review link and no extra manuscript snapshots.
+2. **Read in context.** In **Files Changed**, press `[` and `]` to step through the word-level diff. Read the sentences on either side. Switch to **Source** for line numbers, citations or equations. Take just the disputed phrase back to chat.
 
-### Loop A · Fast Iteration (Direct Chat Edits → Visual Diff & Annotations)
-Best for early drafting, major rewrites, or multi-pass polishing where you want fast turnaround:
-1. **Keep the studio open**: Initialize `.review-studio` (`v1` / `en-v1`) and leave `review_server.py` running in the background.
-2. **Edit in your agent chat**: Ask your agent (or parallel chapter-review agents) to revise chapters and save a snapshot (`v2`, `en-v2`, …), or simply edit live files directly (`latest → live` appears automatically).
-3. **Inspect visually in the browser**: Open `/` (Markdown), `/en` (LaTeX word-level diff), or `/pdf` (`latexdiff` redline PDF) on desktop or phone to verify every changed word, formula, table cell, and page count.
-4. **Fix small things yourself, send big things back to chat**:
-   - **Tiny wording tweaks**: Double-click any paragraph to edit directly in place (LaTeX paragraphs open in **Visual** mode with locked citation/ref/math chips, so typing `15%` auto-escapes cleanly).
-   - **Substantive feedback**: Highlight text or Shift-drag regions on `/pdf` to leave margin notes, then tell your agent in chat: *"Read the open notes in `.review-studio/user_annotations.json` (or `en_annotations.json` / `pdf_annotations.json`) and address them chapter by chapter."*
+   > **Author** — “Most students preferred the new format.” Did we count all students or only those who replied? Check the table.
+   >
+   > **Agent** — Only respondents. I’d write “The majority of students who responded to the survey expressed a preference for the new format.”
+   >
+   > **Author** — Keep my sentence. Replace “students” with “respondents” in the introduction only. Update the same PR.
 
-### Loop B · Safe Polish & Multi-Agent Editing (Agent PR → Review & Redline → Merge)
-Best for late-stage camera-ready polishing, sensitive claims, or running multiple agents on overlapping files (e.g., two agents editing `references.bib`):
-1. **Ask the agent to submit a PR**: Tell your agent explicitly in chat: *"Do not edit `paper/` directly—submit your proposed edits as a PR to Paper Review Studio."* (PR submission is strictly opt-in; agents never create unsolicited PRs.)
-2. **Audit in `/prs/<id>`**: Review rendered KaTeX diffs and line-numbered source diffs file by file. Double-click any paragraph to polish wording right inside the PR (creating `rev 2` without touching `paper/`).
-3. **Verify layout in a sandbox**: Open **Redline PDF** and **Preview PDF** to confirm exact page counts, `Overfull \hbox` warnings, and unresolved citations before touching the live manuscript.
-4. **Merge or bounce back**:
-   - Click **Merge** to apply selected files with automatic three-way merge protection, PDF rebuild, and compile-failure rollback.
-   - Or add inline review comments, click **Request Changes → Copy**, and paste the structured feedback straight back into the agent chat to push `rev 2` to the same PR.
+   If chat offers an **Update this PR** button, check the exact replacement and scope before choosing it. You can keep discussing the wording without submitting anything.
+
+3. **Refresh the same tab.** Check the revision number against the agent’s reply. Does the sentence now read “Most respondents preferred the new format”?
+   - For a tiny fix, double-click the paragraph **inside the PR**. Saving creates a revision and leaves the manuscript untouched.
+   - For several issues, leave inline notes. Use **Request Changes** to generate feedback, then **Copy feedback**. Paste it into chat and ask the agent to update this PR.
+4. **Check related passages.** Does the discussion still say “students”? Do the table and the prose use the same denominator? Check the cited passages before carrying the wording into related work. Reviewers can work in parallel. Assign one writer per shared file, especially `references.bib`, and start every update from the latest PR text, including any manual edits.
+5. **Check the layout and merge once.** For LaTeX, build **Redline PDF** in the PR sandbox to see the changes on the page. Use **Preview PDF** to check the clean layout, page limit, overflow and unresolved references. Rebuild both after a last-minute edit. Confirm the revision and file selection before **Merge**. Merging a subset ends the PR and skips the rest.
+
+### Edit a live draft directly
+
+For an early draft, save a snapshot and ask the agent to edit the live files. Compare the snapshot with `live` in Markdown (`/`) or LaTeX (`/en`). Check the rebuilt PDF at `/pdf` and bring open notes back to chat. **Saving on `/` or `/en` updates both the live file and the latest snapshot.** Take a fresh snapshot before a web edit if you want to preserve the previous one.
 
 ## What's new in v2
 
@@ -161,7 +166,7 @@ Snapshot IDs default to `en-v1`, `en-v2` and so on. Set `snapshot_prefix` in the
 
 ### Review an agent proposal
 
-**PR submission is opt-in. Agents must submit or revise a PR only when the user explicitly requests a PR or review proposal. Never submit unsolicited PRs by default.** A request to review, edit, compile or snapshot a draft alone does not authorize submission. The proposal stays in the local workspace. No Git commit, push or hosting account is involved.
+**Agents may submit or revise a PR only on explicit request.** Reviewing, drafting, compiling and taking snapshots do not authorize submission. Merging requires separate approval. The proposal stays in the local workspace. No Git commit, push or hosting account is involved.
 
 Keep proposed files outside the live tree. From the skill directory, submit the complete new text for each changed file, using paths relative to the live source root. For example, to propose a change to `sections/intro.tex` and then revise the same proposal after feedback, run the following commands at the respective review stages.
 
@@ -171,10 +176,10 @@ python3 scripts/submit_pr.py --workspace ./review --paper-dir ./draft \
   --summary-file ./candidate/summary.md --file sections/intro.tex=./candidate/intro.tex
 
 python3 scripts/submit_pr.py --workspace ./review --paper-dir ./draft \
-  --pr pr-001 --note "Address the review" --stdin-json < ./candidate/revision.json
+  --pr pr-001 --note "Limit the claim to survey respondents" --stdin-json < ./candidate/revision.json
 ```
 
-A revision file can contain `{"files":{"sections/intro.tex":"Revised paragraph.\n","obsolete.tex":null}}`. Omitted files retain their proposals. A `null` value proposes deletion. The CLI also accepts `--patch` for a unified diff and `--dir` for a tree of text files. Use the same root for submission and the server. If `paper_dir` is configured, both use it by default. In a Markdown-only workspace the server uses `source_dir`, so pass that directory explicitly as `--paper-dir` to the CLI. Set `--base-url` for a nondefault server address.
+For a one-sentence example file, `revision.json` could contain `{"files":{"sections/intro.tex":"Most respondents preferred the new format.\n"}}`. For each file already in the PR, edit its latest candidate text. Omitted files retain their proposals. A `null` value proposes deletion. The CLI also accepts `--patch` for a unified diff and `--dir` for a tree of text files. Use the same root for submission and the server. If `paper_dir` is configured, both use it by default. In a Markdown-only workspace the server uses `source_dir`, so pass that directory explicitly as `--paper-dir` to the CLI. Set `--base-url` for a nondefault server address.
 
 Open `/prs` to filter or search by title, author or file. The navigation badge counts open proposals and those awaiting changes. Open `/prs/<id>`, for example `/prs/pr-001`, to compare the current draft with the proposed result. Use `[` and `]` to step through changes. On a phone, open ☰ to select files. Add a note on a rendered block or a numbered source line, then resolve or reopen it. **Request Changes** prepares Markdown in the interface language. Click **Copy feedback** to copy it. The Markdown feedback includes open notes and a revision command. Check local workspace paths before sharing it.
 
@@ -184,7 +189,7 @@ For trusted LaTeX sources, **Redline PDF** runs `latexdiff` against the current 
 
 **Merge** rechecks the revision and selected files. A three-way merge preserves non-overlapping live edits. Overlapping edits block the affected files, which start unchecked. Merging a subset ends the PR and lists skipped files. By default the merge synchronizes the latest existing snapshot. Choose a new labeled snapshot to preserve that version. With automatic PDF rebuild enabled, a compile failure rolls the merge back and shows the log. Merged and closed proposals retain historical diffs. A closed proposal can be reopened.
 
-The loopback JSON API accepts `POST /api/prs` with a title and files map. Read `GET /api/prs/<id>` for the revision, diffs, comments and cached previews. The `feedback` endpoint accepts `"lang": "en"` (default) or `"lang": "zh"`. Post to `update`, `preview`, `merge`, `request-changes`, `feedback`, `close` or `reopen` below that path. Pass `expected_rev` to merge the reviewed revision and `selected_files` to limit the merge or preview. A stale or conflicting merge returns HTTP 409. A failed rebuild returns HTTP 422 with `rolled_back` and `log`. Replace the `comments` array at `/api/prs/<id>/comments` using the returned `ETag` in `If-Match` or the `expected_etag` field. On HTTP 412 reconcile the latest notes before resaving your draft.
+The loopback JSON API accepts `POST /api/prs` with a title and files map. Read `GET /api/prs/<id>` for the revision, diffs, comments and cached previews. The `feedback` endpoint accepts `"lang": "en"` (default) or `"lang": "zh"`. Post to `update`, `preview`, `merge`, `request-changes`, `feedback`, `close` or `reopen` below that path. Pass `expected_rev` to `update` or `merge` to reject stale revisions with HTTP 409. Use `selected_files` to limit the merge or preview. Merge conflicts also return HTTP 409. A failed rebuild returns HTTP 422 with `rolled_back` and `log`. Replace the `comments` array at `/api/prs/<id>/comments` using the returned `ETag` in `If-Match` or the `expected_etag` field. On HTTP 412 reconcile the latest notes before resaving your draft.
 
 Read `GET /api/prs/<id>/source?file=<path>` for the candidate text, revision and SHA-256. Send `file`, `expected_rev`, `expected_etag`, `mode` and `content` to `POST /api/prs/<id>/edit`. Use `file` for complete text, `block` with the returned half-open Unicode character offsets `start` and `end`, or `resolve_conflict` with `expected_live_sha256`. Optional fields include `note` and `rebuild_preview` (`redline` or `preview`). Check `preview.ok` separately from the save result. On HTTP 409 or 412 compare the latest source before retrying.
 

@@ -15,10 +15,10 @@ class TexModelTests(unittest.TestCase):
 
     def test_lossless(self):
         self.run_model([
-            r"\para{Result.} From 8.3\% to 15\% \& a\_b \#2 \$20~\cite{x,y}~\ref{sec:a}.",
+            r"\para{Result.} From 12.4\% to 15\% \& a\_b \#2 \$20~\cite{x,y}~\ref{sec:a}.",
             r"\paragraph{Test} \emph{same} \textit{same} \texttt{x\_y} \textbf{bold \emph{nested}}.",
-            r"\cmd{a{b}c}[x] \footnote{One \emph{word} $5/60$.} \pp\,\ \label{x}\citep[see][p. 4]{key}",
-            r"\( x^{2} \) and $5/60$~\eqref{a}~\autoref{b}~\cref{c}~\Cref{d}~\pageref{e}.",
+            r"\cmd{a{b}c}[x] \footnote{One \emph{word} $7/40$.} \pp\,\ \label{x}\citep[see][p. 4]{key}",
+            r"\( x^{2} \) and $7/40$~\eqref{a}~\autoref{b}~\cref{c}~\Cref{d}~\pageref{e}.",
             "First line. % unmatched { $ & ignored\r\n第二行 📝.\nThird.\rLast.",
             "  Leading and trailing spaces.  ", "", r"A \{literal\} and \% are safe.",
         ], """
@@ -30,11 +30,11 @@ class TexModelTests(unittest.TestCase):
             }
             const tokens = texModel.parse(cases[0]);
             assert.equal(tokens[0].kind, 'bold');
-            assert.equal(tokens[1].value, ' From 8.3% to 15% & a_b #2 $20');
+            assert.equal(tokens[1].value, ' From 12.4% to 15% & a_b #2 $20');
             assert.deepEqual(tokens.slice(2,4).map(t=>t.kind), ['cite','ref']);
             assert.ok(tokens[2].raw.startsWith('~') && tokens[3].raw.startsWith('~'));
-            tokens[1].value = tokens[1].value.replace('8.3%','9%');
-            assert.equal(texModel.serialize(tokens),cases[0].replace('8.3','9'));
+            tokens[1].value = tokens[1].value.replace('12.4%','18%');
+            assert.equal(texModel.serialize(tokens),cases[0].replace('12.4','18'));
         """)
 
     def test_source_only(self):

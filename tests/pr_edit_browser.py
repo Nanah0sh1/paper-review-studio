@@ -429,12 +429,12 @@ def select_text(visual, text):
 
 def check_visual(page, url, draft, mobile, proposal):
     path = draft / "sample.tex"
-    raw = (r"\para{Results.} Rate 8.3\% with \emph{ordinary} \textbf{words} and \texttt{code}."
-           "\n" r"See~\cite{alpha} and~\ref{eq:a}: $5/60$~\cite{alpha}."
+    raw = (r"\para{Results.} Rate 12.4\% with \emph{ordinary} \textbf{words} and \texttt{code}."
+           "\n" r"See~\cite{alpha} and~\ref{eq:a}: $7/40$~\cite{alpha}."
            "\n" r"More \& x\_y \#1 \$2 \pp\,\ \custom{a{b}}. \label{example}")
     pad = "".join(f"Sample text {i}.\n\n" for i in range(25))
     text = pad + raw + "\n\n" + r"\begin{equation}x=2\label{eq:a}\end{equation}" + "\n\n" + pad
-    live = text.replace("8.3", "8.1") if proposal else text
+    live = text.replace("12.4", "11.2") if proposal else text
     path.write_bytes(live.encode())
     page.evaluate("localStorage.removeItem('prs_tex_edit_mode')")
     loc = page.locator
@@ -470,8 +470,8 @@ def check_visual(page, url, draft, mobile, proposal):
     expect(visual).to_be_focused()
     expect(body).to_be_hidden()
     expect(field).to_be_hidden()
-    expect(visual).to_contain_text("8.3%")
-    expect(visual).not_to_contain_text(r"8.3\%")
+    expect(visual).to_contain_text("12.4%")
+    expect(visual).not_to_contain_text(r"12.4\%")
     expect(visual.locator(".tex-bold")).to_have_count(2)
     expect(visual.locator(".tex-italic")).to_have_text("ordinary")
     expect(visual.locator(".tex-mono")).to_have_text("code")
@@ -486,9 +486,9 @@ def check_visual(page, url, draft, mobile, proposal):
     source.click()
     expect(field).to_have_value(raw)
     rich.click()
-    select_text(visual, "8.3%")
+    select_text(visual, "12.4%")
     page.keyboard.insert_text("15%")
-    edited = raw.replace("8.3", "15")
+    edited = raw.replace("12.4", "15")
     expect(field).to_have_value(edited)
     select_text(visual, "ordinary")
     page.keyboard.insert_text("A&B_#%$")
@@ -530,7 +530,7 @@ def check_visual(page, url, draft, mobile, proposal):
             visual.press("Meta+Enter")
         saved = path.read_bytes()
         assert saved == (draft.parent / "en_versions/en-v2/sample.tex").read_bytes()
-    assert saved == text.replace("8.3", "15").encode()
+    assert saved == text.replace("12.4", "15").encode()
     settle(page)
     expect(body).to_contain_text("15%")
     assert page.evaluate("scrollY") > 200
@@ -541,7 +541,7 @@ def check_visual(page, url, draft, mobile, proposal):
     if proposal:
         assert page.request.post(api + "/close", data={}).ok
     else:
-        path.write_text(text.replace("8.3", "17"))
+        path.write_text(text.replace("12.4", "17"))
     with page.expect_response(lambda r: r.url.endswith("/edit")) as stale:
         visual.press("Control+Enter")
     assert stale.value.status == (409 if proposal else 412)
