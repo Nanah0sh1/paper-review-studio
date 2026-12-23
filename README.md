@@ -7,6 +7,7 @@ A reusable agent skill and local review studio for Markdown drafts, LaTeX revisi
 - **Markdown · `/`** — Compare arbitrary versions from a sticky toolbar. Step through changes with `[` and `]`, search with `⌘K`, `Ctrl+K` or `/`, and keep your place across side-by-side, inline and clean reading modes. Wide tables scroll horizontally, pin the first column and can stack at full width.
 - **LaTeX · `/en`** — Review sections in manuscript order, switch between formatted text and Raw LaTeX, inspect formulas with offline KaTeX and save snapshots. The viewer recognizes simple zero-argument preamble macros.
 - **PDF · `/pdf`** — Compare clean and `latexdiff` redline PDFs. Offline PDF.js renders HiDPI pages with selectable text. Highlight text across two columns, Shift-drag a region, Shift-click a pin or attach a page note. Margin cards follow the selected version. The drawer keeps notes from all versions.
+- **PRs · `/prs`** — [Review explicitly requested proposals](#review-an-agent-proposal), return inline feedback and merge selected files.
 - **Annotations** — Edit, resolve, reopen, filter and copy notes as Markdown. Each view uses its own workspace file (`user_annotations.json`, `en_annotations.json`, `pdf_annotations.json`). Atomic saves and ETags protect concurrent edits. A stale save gets HTTP 412 so you can review the latest notes before retrying.
 - **Review workflow** — [SKILL.md](./SKILL.md) and the [review prompts](./references/review-prompts.md) cover parallel section review, annotation triage, claim strength, venue style and independent second opinions.
 
@@ -25,6 +26,8 @@ paper-review-studio/
 │   ├── init_workspace.py         # Scan manuscript, generate review_config.json & v1 snapshot
 │   ├── snapshot_version.py       # Snapshot live manuscript to vN & archive handled annotations
 │   ├── review_server.py          # Local Markdown, LaTeX and PDF review server
+│   ├── submit_pr.py              # Submit or revise a local proposal on request
+│   ├── pr_engine.py              # Proposal storage, review, preview builds and merges
 │   ├── latex_diff.py             # LaTeX snapshots, section diffs and redline PDFs
 │   └── export_pdf.py             # Standalone Tone UI A4 PDF exporter (Headless Chrome + KaTeX)
 ├── assets/
@@ -91,9 +94,9 @@ python3 scripts/export_pdf.py \
 
 For a new workspace, add `--paper-dir ./tex --page-limit 10` to `init_workspace.py`. Both flags are optional. You can also set `paper_dir`, `venue` and `page_limit` in `review_config.json`. Relative config paths resolve from the workspace. The PDF page-limit hint appears only when a limit is set.
 
-The default tabs are **Markdown | LaTeX | PDF**. To rename them and their browser titles, add `"tab_labels": {"md": "Draft", "latex": "Source", "pdf": "Proof"}` to `review_config.json` and refresh. Omitted or blank labels keep their defaults.
+The default tabs are **Markdown | LaTeX | PDF | PRs**. To rename them and their browser titles, add `"tab_labels": {"markdown": "Draft", "latex": "Source", "pdf": "Proof", "prs": "Proposals"}` to `review_config.json` and refresh. The older `md` alias still works. Set `tab_labels.prs` to rename the PR tab. Omitted or blank labels keep their defaults.
 
-For an existing workspace, supply the directory at launch. The server accepts `--host` (loopback only), `--port`, `--main-tex` (default `main.tex`) and `--pdf` (default `<paper-dir>/main.pdf`). Use `--pdf ./draft.pdf` alone to annotate an existing PDF. With no paper directory or PDF, only Markdown appears.
+For an existing workspace, supply the directory at launch. The server accepts `--host` (loopback only), `--port`, `--main-tex` (default `main.tex`) and `--pdf` (default `<paper-dir>/main.pdf`). Use `--pdf ./draft.pdf` alone to annotate an existing PDF. Markdown-only workspaces support proposals without PDF previews.
 
 ```bash
 python3 scripts/review_server.py --workspace ./.review-studio --paper-dir ./tex
@@ -114,11 +117,44 @@ Use the same `--main-tex` throughout for a different entry file. The parser foll
 
 Snapshot IDs default to `en-v1`, `en-v2` and so on. Set `snapshot_prefix` in the config or pass `--prefix rev-` to `snapshot` for IDs like `rev-1`. Snapshots in `en_versions/` capture TeX sources, referenced bibliographies and the current PDF if present. For a custom PDF, pass `--pdf` to `snapshot` as well. Redlines in `en_diffs/` use the project's current classes, styles and graphics. Keep those resources available. Use `redline --force` to bypass the cache.
 
+### Review an agent proposal
+
+**PR submission is opt-in. Agents must submit or revise a PR only when the user explicitly requests a PR or review proposal. Never submit unsolicited PRs by default.** A request to review, edit, compile or snapshot a draft alone does not authorize submission. The proposal stays in the local workspace. No Git commit, push or hosting account is involved.
+
+Keep proposed files outside the live tree. From the skill directory, submit the complete new text for each changed file, using paths relative to the live source root. For example, to propose a change to `sections/intro.tex` and then revise the same proposal after feedback, run the following commands at the respective review stages.
+
+```bash
+python3 scripts/submit_pr.py --workspace ./review --paper-dir ./draft \
+  --title "Clarify the introduction" --author "Editor" --session "review-1" \
+  --summary-file ./candidate/summary.md --file sections/intro.tex=./candidate/intro.tex
+
+python3 scripts/submit_pr.py --workspace ./review --paper-dir ./draft \
+  --pr pr-001 --note "Address the review" --stdin-json < ./candidate/revision.json
+```
+
+A revision file can contain `{"files":{"sections/intro.tex":"Revised paragraph.\n","obsolete.tex":null}}`. Omitted files retain their proposals. A `null` value proposes deletion. The CLI also accepts `--patch` for a unified diff and `--dir` for a tree of text files. Use the same root for submission and the server. If `paper_dir` is configured, both use it by default. In a Markdown-only workspace the server uses `source_dir`, so pass that directory explicitly as `--paper-dir` to the CLI. Set `--base-url` for a nondefault server address.
+
+Open `/prs` to filter or search by title, author or file. The navigation badge counts open proposals and those awaiting changes. Open `/prs/<id>`, for example `/prs/pr-001`, to compare the current draft with the proposed result. Use `[` and `]` to step through changes. On a phone, open ☰ to select files. Add a note on a rendered block or a numbered source line, then resolve or reopen it. **Request Changes** copies nothing until you click **Copy**. The Markdown feedback includes open notes and a revision command. Check local workspace paths before sharing it.
+
+On an open PR or one awaiting changes, choose **编辑** beside a rendered Markdown or LaTeX block, or **编辑整文件** in either diff view. An ambiguous block opens the full candidate. **⌘/Ctrl+Enter** saves a revision under the original author with an optional note. **Esc** cancels. A stale save keeps your draft for comparison. Use **解决冲突并编辑** to reconcile the three versions and remove the conflict markers. Saving a resolution updates that file’s PR base to the checked live version. Only **Merge** changes the live files. Restoring a file to its base withdraws its change. Close the PR to withdraw the last change.
+
+For trusted LaTeX sources, **Redline PDF** runs `latexdiff` against the current draft. **Preview PDF** compiles the selected candidate and reports pages, change in page count, overfull boxes and unresolved references or citations. Both use disposable build directories and the bundled offline PDF.js viewer. Changing the sources, selected files or PR revision invalidates the matching preview. **Shift+⌘/Ctrl+Enter** saves and rebuilds the sandbox redline. A failed build leaves the revision saved. The build directory isolates outputs but is not a security boundary for untrusted TeX.
+
+**Merge** rechecks the revision and selected files. A three-way merge preserves non-overlapping live edits. Overlapping edits block the affected files, which start unchecked. Merging a subset ends the PR and lists skipped files. By default the merge synchronizes the latest existing snapshot. Choose a new labeled snapshot to preserve that version. With automatic PDF rebuild enabled, a compile failure rolls the merge back and shows the log. Merged and closed proposals retain historical diffs. A closed proposal can be reopened.
+
+The loopback JSON API accepts `POST /api/prs` with a title and files map. Read `GET /api/prs/<id>` for the revision, diffs, comments and cached previews. Post to `update`, `preview`, `merge`, `request-changes`, `feedback`, `close` or `reopen` below that path. Pass `expected_rev` to merge the reviewed revision and `selected_files` to limit the merge or preview. A stale or conflicting merge returns HTTP 409. A failed rebuild returns HTTP 422 with `rolled_back` and `log`. Replace the `comments` array at `/api/prs/<id>/comments` using the returned `ETag` in `If-Match` or the `expected_etag` field. On HTTP 412 reconcile the latest notes before resaving your draft.
+
+Read `GET /api/prs/<id>/source?file=<path>` for the candidate text, revision and SHA-256. Send `file`, `expected_rev`, `expected_etag`, `mode` and `content` to `POST /api/prs/<id>/edit`. Use `file` for complete text, `block` with the returned half-open Unicode character offsets `start` and `end`, or `resolve_conflict` with `expected_live_sha256`. Optional fields include `note` and `rebuild_preview` (`redline` or `preview`). Check `preview.ok` separately from the save result. On HTTP 409 or 412 compare the latest source before retrying.
+
+For isolated end-to-end checks with Chrome, Node, TeX Live, `latexdiff` and `pdfinfo` installed, run `uv run --with playwright tests/pr_workflow_browser.py` and `uv run --with playwright tests/pr_edit_browser.py`. Each test uses temporary files and shuts down its own server.
+
 ### Edit the live manuscript
 
-Hover over a block and choose **编辑**, or use **编辑整章** on `/` and **编辑整节 .tex** on `/en`. The editor loads the current source from the configured `source_dir` or `paper_dir`. Saving from a historical comparison switches to that snapshot → `live`. If a historical block no longer has a unique match, the editor opens the full live file for manual review. Historical snapshots stay read-only.
+Hover over a block and choose **编辑**, or use **编辑整章** on `/` and **编辑整节 .tex** on `/en`. The editor loads the current source from the configured `source_dir` or `paper_dir`. If a historical block no longer has a unique match, the editor opens the full live file for manual review. Saving updates that file in both the live draft and the latest snapshot, if one exists. Earlier snapshots stay read-only. Create a new snapshot before editing to preserve the current one.
 
-Use **⌘/Ctrl+Enter** to save or **Esc** to cancel. On `/`, **保存快照** copies all configured Markdown chapters to the next `vN` and updates the workspace labels. On `/en`, **保存并重编 PDF** (**Shift+⌘/Ctrl+Enter**) also rebuilds the live PDF. A failed build leaves the source saved, keeps the previous PDF and displays the compiler log in the open editor. A successful build links to both PDF views.
+Saving keeps the selected comparison unless the target is historical. In that case the old target becomes the base and the latest snapshot becomes the target. Without an explicit comparison, `/` and `/en` show the last two snapshots when sources match, or latest → `live` when external edits are pending.
+
+Use **⌘/Ctrl+Enter** to save or **Esc** to cancel. On `/`, **保存快照** copies all configured Markdown chapters to the next `vN` and updates the workspace labels. On `/en`, **保存并重编 PDF** (**Shift+⌘/Ctrl+Enter**) also updates the live and latest PDFs on success. A separate rebuild from `/pdf` updates the latest PDF only if the TeX and bibliography sources match. A failed build leaves the source saved, keeps the previous PDF and displays the compiler log in the open editor. A successful build links to both PDF views.
 
 Each edit checks the SHA-256 ETag of the complete file. If another writer changes it, the editor keeps your draft and shows the disk version. Load that version, merge your draft and save again before leaving the page.
 

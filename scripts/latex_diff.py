@@ -197,7 +197,7 @@ def list_en_versions(workspace, paper_dir, main_tex="main.tex", pdf_path=None):
 
 
 def snapshot_en_version(workspace, paper_dir, label=None, main_tex="main.tex", prefix="en-v", pdf_path=None):
-    """Stage an immutable revision and publish the ordered manifest last."""
+    """Stage a new revision and publish the ordered manifest last."""
     if not isinstance(prefix, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", prefix):
         raise ValueError("Snapshot prefixes may contain letters, digits, '_' and '-'")
     pattern = re.compile(re.escape(prefix) + r"([1-9]\d*)")
@@ -385,6 +385,8 @@ def rebuild_pdf(workspace, paper_dir, main_tex, pdf_path):
             out.write_bytes(data)
         _stage_assets(tmp, paper, Path(workspace).resolve(), main_tex, files, files)
         pdf, log = compile_pdf(tmp, main_tex)
+        if _sources(paper, main_tex)[0] != files:
+            raise ValueError("Sources changed during compilation. Retry the build.")
         pdf.replace(pdf_path)
     return log
 

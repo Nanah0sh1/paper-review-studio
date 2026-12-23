@@ -69,6 +69,22 @@ class RevisionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.compare("../source")
 
+    def test_external_change_during_rebuild_keeps_previous_pdf(self):
+        self.main.write_text(r"\begin{document}Before\end{document}")
+        previous = self.paper / "main.pdf"
+        previous.write_bytes(b"%PDF-previous")
+
+        def compile_stub(directory, main_tex):
+            self.main.write_text(r"\begin{document}After\end{document}")
+            pdf = directory / "article.pdf"
+            pdf.write_bytes(b"%PDF-stale")
+            return pdf, "done"
+
+        with patch.object(latex, "compile_pdf", side_effect=compile_stub):
+            with self.assertRaisesRegex(ValueError, "Sources changed"):
+                latex.rebuild_pdf(self.workspace, self.paper, self.main.name, previous)
+        self.assertEqual(previous.read_bytes(), b"%PDF-previous")
+
     def test_cache_tracks_assets_inside_workspace_and_retains_last_good_pdf(self):
         self.main.write_text(r"\documentclass{article}\begin{document}Body\end{document}")
         style = self.paper / "local.sty"

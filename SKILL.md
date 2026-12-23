@@ -16,7 +16,7 @@ The v2 studio combines chapter-based review with a local Markdown, LaTeX and PDF
 Run the scripts relative to this skill directory with Python 3.9+ on macOS or Linux. The server uses the standard library, bundled offline KaTeX (MIT) and PDF.js 4.10.38 (Apache-2.0). Standalone Markdown PDF export requires Chrome or Chromium.
 
 - [scripts/init_workspace.py](./scripts/init_workspace.py) — scans manuscript chapters, creates `review_config.json`, snapshots `v1`, and partitions chapters into parallel reviewer groups (`part1`..`part4`).
-- [scripts/review_server.py](./scripts/review_server.py) — serves Markdown (`/`), LaTeX (`/en`) and PDF (`/pdf`). Reads updated version labels on refresh.
+- [scripts/review_server.py](./scripts/review_server.py) — serves Markdown (`/`), LaTeX (`/en`), PDF (`/pdf`) and proposals (`/prs`). Reads updated version labels on refresh.
 - [scripts/latex_diff.py](./scripts/latex_diff.py) — discovers sections from LaTeX inputs, reads simple macros and manages snapshots, source comparisons and redline PDFs.
 - [scripts/snapshot_version.py](./scripts/snapshot_version.py) — snapshots live manuscript files into `versions/vN/`, updates version labels, and optionally archives handled annotations.
 - [scripts/export_pdf.py](./scripts/export_pdf.py) — exports any version snapshot to a standalone Tone UI styled A4 PDF via Headless Chrome + bundled offline KaTeX.
@@ -60,7 +60,7 @@ Tell the user the local URL (`http://127.0.0.1:18765/`). Keep this server runnin
 
 ### Optional LaTeX and PDF review
 
-- The tabs default to **Markdown | LaTeX | PDF**. Set `"tab_labels": {"md": "Draft", "latex": "Source", "pdf": "Proof"}` in `review_config.json` to customize the tabs and browser titles. Omitted or blank entries use the defaults.
+- The tabs default to **Markdown | LaTeX | PDF | PRs**. Set `"tab_labels": {"markdown": "Draft", "latex": "Source", "pdf": "Proof", "prs": "Proposals"}` in `review_config.json` to customize the tabs and browser titles. The older `md` alias still works. Set `tab_labels.prs` to rename the PR tab. Omitted or blank entries use the defaults.
 - Add `--paper-dir <tex-dir>` and optionally `--page-limit <pages>` at initialization. The initializer saves these settings in `review_config.json`. For existing workspaces, pass `--paper-dir` at launch or set `paper_dir` in the config. Set `venue` and `page_limit` for a venue-specific PDF hint.
 - With no LaTeX directory or PDF, use Markdown at `/`. For a standalone PDF, start the server with `--pdf <file>`. The default PDF is `<paper-dir>/main.pdf`. Pass the same `--main-tex <name>` to the server and LaTeX CLI if the entry file differs from `main.tex`.
 - At `/en`, check section order, rendered formulas and the Raw LaTeX toggle. Compare two snapshots or a snapshot against `live`. Use `/pdf` to inspect the actual layout, switch between clean and redline PDFs and annotate text, Shift-dragged boxes, Shift-click pins or whole pages.
@@ -77,10 +77,21 @@ python3 scripts/latex_diff.py section-diff --workspace <workspace> --base en-v1 
 python3 scripts/latex_diff.py redline --workspace <workspace> --base en-v1 --target live
 ```
 
+### Optional agent PR review
+
+**Agents must submit or revise a PR only when the user explicitly asks for a PR or a review proposal. Never submit unsolicited PRs by default.** A routine request to review or edit a manuscript does not authorize a PR. Do not merge for the user without permission.
+
+- Keep candidate texts outside the live manuscript. Run `python3 scripts/submit_pr.py --workspace <workspace> --paper-dir <live-root> --title "Clarify wording" --file chapter.md=<candidate-file>`. Use the server's `paper_dir`, or its `source_dir` for Markdown-only review. The CLI also accepts `--patch` or `--stdin-json` with a `files` map of complete texts and `null` deletions.
+- Return the local `/prs/<id>` link. The user can filter `/prs`, compare rendered or numbered source diffs, add inline notes and request changes. Copy the feedback Markdown, address open comments and use `scripts/submit_pr.py --pr <id>` with the same workspace and source root to revise the existing proposal.
+- On an active PR, reviewers can use **编辑** on a rendered Markdown or LaTeX block or **编辑整文件** in either diff view. **解决冲突并编辑** opens the three-way text. Remove the markers and save to rebase that file against the checked live version. Each save records a revision and optional note, preserves the submitting author and leaves live files untouched until **Merge**. On a stale save, compare the retained draft with the latest candidate.
+- For trusted LaTeX projects, build the selected files in the Redline PDF or Preview PDF sandbox. **Shift+⌘/Ctrl+Enter** in a PR editor saves and rebuilds the sandbox redline. Inspect page limits, unresolved references and the log. These previews leave the live manuscript unchanged.
+- Merge preserves disjoint edits via a three-way merge and blocks overlapping edits. A selective merge finishes the proposal and lists skipped files. The default synchronizes the latest snapshot. Choose a new snapshot to keep the prior version intact. With automatic PDF rebuild enabled, compile failure rolls back the merge. Recheck conflicts after HTTP 409 and reconcile stale comments after HTTP 412.
+- See the [CLI examples and HTTP contract](./README.md#review-an-agent-proposal) for revision payloads and verification.
+
 ### Manual editing during review
 
 - Use **编辑** for one block or the chapter/section header for a full source file. **⌘/Ctrl+Enter** saves to the live draft and **Esc** cancels. When starting from a snapshot, check the comparison hint. If a block moved or changed and cannot be matched uniquely, locate it in the full live file.
-- Leave `versions/` and `en_versions/` immutable. On `/`, use **保存快照** to capture the live Markdown chapters as the next version. On HTTP 412, keep the editor open and merge the draft with the latest disk text before saving again.
+- Web saves also update the edited file in the latest snapshot. Create a new snapshot before editing to preserve the current one. Earlier snapshots are read-only. On `/`, use **保存快照** to capture the live Markdown chapters as the next version. On HTTP 412, keep the editor open and merge the draft with the latest disk text before saving again.
 - On `/en`, **Shift+⌘/Ctrl+Enter** saves and compiles. If the build fails, the source is already saved and the previous PDF remains available. Correct the error in the open editor, rebuild, then check the clean PDF and redline links.
 
 ### Stage 1: Partitioned Parallel PC Review (Pass 1 — Structure & Venue Fit)
@@ -102,7 +113,7 @@ python3 <skill-dir>/scripts/snapshot_version.py \
 
 ### Stage 2: Visual Diff & Author Margin Annotation Loop (Pass 2)
 
-1. Invite the user to open/refresh `http://127.0.0.1:18765/` (defaults to the latest two versions, e.g. `v1 → v2`).
+1. Invite the user to open/refresh `http://127.0.0.1:18765/` (defaults to the latest two versions, or latest → `live` for external edits).
 2. Use the sticky version picker, `[` / `]` for changes and `⌘K` / `Ctrl+K` / `/` for search. Reading position follows mode changes. Scroll wide tables with the first column pinned or stack both versions. Select text or use a paragraph button to annotate. Resolve, reopen, filter or copy notes as Markdown.
 3. When the user says they finished annotating (e.g. "看下我的批注" / "check my notes"):
    - Read the relevant workspace files. Markdown uses `user_annotations.json`, LaTeX uses `en_annotations.json`, and PDF uses `pdf_annotations.json`. Match notes to their comparison or PDF version. If an ETag conflict returns HTTP 412, reconcile the latest notes before retrying.
@@ -161,7 +172,7 @@ python3 <skill-dir>/scripts/export_pdf.py \
 
 ## Core Discipline Rules
 
-- **Never overwrite previous snapshots** unless the user explicitly asks to fold edits into the current version; new versions let the user compare any `vA → vB` pair in the UI.
+- **Keep historical snapshots read-only.** Let the server synchronize web edits to the latest snapshot. Capture external revisions as new versions.
 - **Keep section reviewers strictly read-only** — only the coordinator edits live manuscript files, preventing merge conflicts and preserving cross-chapter consistency.
 - **No-prior rule for second opinions** — when consulting an outside model, provide raw manuscript text and the design question without leaking prior conclusions.
 - **Archive handled Markdown annotations** with `--archive-annotations`. LaTeX and PDF notes remain in their own files.

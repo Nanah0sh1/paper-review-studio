@@ -4,22 +4,25 @@ import argparse
 import difflib
 import hashlib
 import html
+import io
 import json
 import os
+import shutil
 import re
 import subprocess
 import tempfile
 import threading
 import time
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 if __package__:
-    from . import latex_diff
+    from . import latex_diff, pr_engine
 else:
     import latex_diff
+    import pr_engine
 
 
 PAPER_DIR = PDF_PATH = None
@@ -825,13 +828,75 @@ def patch_source(key, name, path, data, payload):
     return new_data, (start, start + len(replacement))
 
 
+@contextmanager
+def latest_snapshot(key):
+    """Select the only mutable snapshot under the same lock as snapshot creation."""
+    tex = key == "section"
+    root = Path(WORKSPACE).resolve() / ("en_versions" if tex else "versions")
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise PermissionError("Invalid snapshot directory")
+    if not root.exists():
+        yield None, None
+        return
+    with latex_diff._locked(root):
+        manifest = None
+        if tex:
+            path = root / "manifest.json"
+            if path.is_symlink():
+                raise PermissionError("Invalid snapshot manifest")
+            manifest = latex_diff._read_json(path) if path.exists() else {"versions": []}
+            ids = [entry["id"] for entry in manifest["versions"]]
+        else:
+            ids = list_versions(root)
+        if not ids:
+            yield None, None
+            return
+        latest = ids[-1]
+        if (latest == "live" or not re.fullmatch(r"[A-Za-z0-9_-]+", latest)
+                or latest in ids[:-1]):
+            raise ValueError("Invalid latest snapshot")
+        directory = root / latest
+        if directory.is_symlink() or not directory.is_dir():
+            raise PermissionError("Invalid latest snapshot directory")
+        if tex and not isinstance(manifest["versions"][-1].get("files_sha256"), dict):
+            raise ValueError("Invalid snapshot hashes")
+        yield directory, manifest
+
+
+def sync_latest(directory, manifest, name, data, pages=None):
+    """Called only with a locked, server-selected directory and a validated live filename."""
+    dest = directory / name
+    if Path(name).is_absolute() or ".." in Path(name).parts or dest.resolve() != dest:
+        raise PermissionError("Invalid snapshot destination")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if manifest is None:
+        atomic_save(dest, data)
+        return
+    entry = manifest["versions"][-1]
+    entry["files_sha256"][name] = hashlib.sha256(data).hexdigest()
+    if name == "main.pdf":
+        entry["pages"] = pages
+    previous = dest.read_bytes() if dest.exists() else None
+    atomic_save(dest, data)
+    try:
+        latex_diff._write_json(directory.parent / "manifest.json", manifest)
+    except OSError:
+        if previous is None:
+            dest.unlink()
+        else:
+            atomic_save(dest, previous)
+        raise
+
+
 def save_source(key, payload, expected):
     uid, name, path = source = find_source(key, payload.get(key))
     rebuild = payload.get("rebuild", False)
     if type(rebuild) is not bool or (rebuild and (key != "section" or not can_rebuild())):
         raise ValueError("A live LaTeX build is unavailable for this source")
     # Serialize every TeX write with builds and snapshots, including save-only edits.
-    with BUILD_LOCK if key == "section" else nullcontext(), source_lock(path):
+    # Take the versions lock before the file lock, as in snapshot_markdown.
+    build_lock = BUILD_LOCK if key == "section" else nullcontext()
+    with build_lock, latest_snapshot(key) as (directory, manifest), source_lock(path):
         def current():
             if find_source(key, uid) != source or not writable(path):
                 raise PermissionError("Live source unavailable or read-only")
@@ -848,14 +913,25 @@ def save_source(key, payload, expected):
                     raise SourceConflict
 
             atomic_save(path, updated, check_disk)
+            if directory:
+                try:
+                    sync_latest(directory, manifest, name, updated)
+                except (OSError, ValueError, RuntimeError):
+                    # Do not undo a third-party edit made during a failed sync.
+                    if path.read_bytes() == updated:
+                        atomic_save(path, data)
+                    raise
         except SourceConflict:
             return 412, dict(ok=False, saved=False, error=CONFLICT, **source_data(key, source, current()))
         _FAILED_SPANS.pop(path, None)
-        result = dict(ok=True, saved=True, etag=etag(updated), file=name)
+        result = dict(ok=True, saved=True, etag=etag(updated), file=name,
+                      latest=directory.name if directory else None)
         if rebuild:
             report = rebuild_latex_pdf()
             report["pages"] = report.get("meta", {}).get("pages")
             result["build"] = report
+            if report["ok"] and directory:
+                sync_latest(directory, manifest, "main.pdf", PDF_PATH.read_bytes(), report["pages"])
             if not report["ok"] and span:
                 _FAILED_SPANS[path] = (result["etag"], *span)
                 result.update(raw_start=span[0], raw_end=span[1])
@@ -864,6 +940,27 @@ def save_source(key, payload, expected):
 
 def next_md_version(versions):
     return "v" + str(1 + max((int(v[1:]) for v in versions if re.fullmatch(r"v[0-9]+", v)), default=0))
+
+
+def markdown_pair(versions, sources, query):
+    """Compare configured chapters byte-for-byte, including new or missing files."""
+    snapshots = [v for v in versions if v != "live"]
+    if not snapshots:
+        fallback = "live" if "live" in versions else "v1"
+        return fallback, fallback
+    latest = snapshots[-1]
+    base = snapshots[-2] if len(snapshots) > 1 else latest
+    if "live" in versions and "base" not in query and "target" not in query:
+        directory = Path(WORKSPACE) / "versions" / latest
+        for chapter in load_config().get("chapters", []):
+            name = chapter["file"]
+            saved = directory / name
+            source = sources.get(chapter["id"])
+            if (bool(source) != saved.is_file()
+                    or (source and source[1].read_bytes() != saved.read_bytes())):
+                return latest, "live"
+    a, b = query.get("base", [base])[0], query.get("target", [latest])[0]
+    return (a if a in versions else base), (b if b in versions else latest)
 
 
 def snapshot_markdown(label=None):
@@ -973,7 +1070,14 @@ def can_rebuild():
 def latex_versions():
     if not has_source():
         raise ValueError("Set --paper-dir and --main-tex to review LaTeX sources.")
-    return latex_diff.list_en_versions(WORKSPACE, PAPER_DIR, MAIN_TEX, PDF_PATH)
+    versions = latex_diff.list_en_versions(WORKSPACE, PAPER_DIR, MAIN_TEX, PDF_PATH)
+    if len(versions) > 1:
+        versions[-1]["differs_from_latest"] = source_hashes(versions[-1]) != source_hashes(versions[-2])
+    return versions
+
+
+def source_hashes(version):
+    return {k: v for k, v in version["files_sha256"].items() if k.endswith((".tex", ".bib"))}
 
 
 def download_slug():
@@ -1015,6 +1119,8 @@ def latex_pair(versions, query):
     ids = [entry["id"] for entry in versions]
     # The backend lists snapshots oldest first, then the virtual live revision.
     base, target = ids[-3:-1] if len(ids) >= 3 else (ids[0], "live")
+    if "base" not in query and "target" not in query and versions[-1].get("differs_from_latest"):
+        return ids[-2], "live"
     base = query.get("base", [base])[0]
     target = query.get("target", [target])[0]
     if base not in ids or target not in ids:
@@ -1053,6 +1159,18 @@ def selected_pdf(query):
     return path, f"{download_slug()}_{base}_to_{target}_redline.pdf", dict(report, mode=mode)
 
 
+def rebuild_live_pdf():
+    """A separate rebuild must not attach unrelated external edits to a snapshot."""
+    with latest_snapshot("section") as (directory, manifest):
+        report = rebuild_latex_pdf()
+        if report["ok"] and directory:
+            live = latex_diff._sources(PAPER_DIR, MAIN_TEX)[0]
+            if (latex_diff._hashes(live) == source_hashes(manifest["versions"][-1])
+                    and live == latex_diff._sources(directory, MAIN_TEX)[0]):
+                sync_latest(directory, manifest, "main.pdf", PDF_PATH.read_bytes(), report["meta"]["pages"])
+        return report
+
+
 def rebuild_latex_pdf():
     """Called under BUILD_LOCK. Only publish the PDF after a successful final pass."""
     try:
@@ -1081,38 +1199,83 @@ window.addEventListener('storage', ({key, newValue}) => {
 """
 
 
+TAB_ROUTES = {"/": "markdown", "/en": "latex", "/pdf": "pdf", "/prs": "prs"}
+ACTIVE_PR = ("open", "changes_requested")
+
+
 def tab_labels(cfg):
-    """Return HTML-safe labels for the switcher and browser titles, in route order."""
+    """HTML-safe labels shared by the switcher and browser titles."""
     custom = cfg.get("tab_labels")
-    if not isinstance(custom, dict):
-        custom = {}
-    labels = {}
-    for path, key, default in (("/", "md", "Markdown"), ("/en", "latex", "LaTeX"), ("/pdf", "pdf", "PDF")):
-        value = custom.get(key)
-        label = value.strip() if isinstance(value, str) else ""
-        labels[path] = html.escape(label or default)
+    custom = custom if isinstance(custom, dict) else {}
+    labels = dict(markdown="Markdown", latex="LaTeX", pdf="PDF", prs="PRs")
+    for key, default in labels.items():
+        value = custom.get(key, custom.get("md") if key == "markdown" else None)
+        labels[key] = html.escape(value.strip() if isinstance(value, str) and value.strip() else default)
     return labels
 
 
+def pr_list():
+    if not (Path(WORKSPACE) / "prs").exists():
+        return []
+    return pr_engine.list_prs(WORKSPACE)
+
+
+def pr_counts(prs):
+    counts = dict(open=0, changes_requested=0, merged=0, closed=0, all=len(prs))
+    for pr in prs:
+        counts[pr["status"]] += 1
+    counts["active"] = sum(counts[key] for key in ACTIVE_PR)
+    return counts
+
+
 def studio_switch(active, labels=None):
-    if not PAPER_DIR and not PDF_PATH:
-        return ""
-    if labels is None:
-        labels = tab_labels(load_config())
+    labels = labels or tab_labels(load_config())
+    try:
+        count = pr_counts(pr_list())["active"]
+    except (ValueError, OSError):
+        count = 0  # A missing proposal must not disable manuscript review.
     tabs = []
-    for path, name in labels.items():
+    for path, key in TAB_ROUTES.items():
         current = ' data-active="true" aria-current="page"' if active == path else ""
-        tabs.append(f'<a class="tone-seg-item tone-pressable" href="{path}"{current}>{name}</a>')
+        badge = f'<small class="pr-count">{count or ""}</small>' if key == "prs" else ""
+        tabs.append(f'<a class="tone-seg-item tone-pressable" href="{path}"{current}>'
+                    f'<span>{labels[key]}</span>{badge}</a>')
     return '<nav class="tone-seg studio-switch" aria-label="视图切换">' + "".join(tabs) + "</nav>"
 
 
 SWITCH_STYLE = """
-.studio-switch.tone-seg { display:grid; grid-template-columns:1.2fr 1.2fr .6fr; margin:12px;
+.studio-switch.tone-seg { display:grid; grid-template-columns:1.45fr 1fr .75fr 1fr; margin:12px;
   background:var(--tone-rail); padding:2.5px; gap:2px; border-radius:99px; flex-shrink:0; }
-.studio-switch .tone-seg-item { font-size:12px; height:31px; padding:6px 2px; border-radius:99px;
+.studio-switch .tone-seg-item { display:flex; align-items:center; gap:3px; min-width:0; font-size:12px;
+  height:31px; padding:6px 1px; border-radius:99px; color:var(--tone-ink-muted);
   white-space:nowrap; justify-content:center; text-decoration:none; }
-.studio-switch a[data-active=true] { font-weight:600; background:var(--tone-bg-surface);
-  border:none; box-shadow:0 1px 2px rgba(0,0,0,.08); }
+.studio-switch a span { overflow:hidden; text-overflow:ellipsis; }
+.studio-switch a[data-active=true], .studio-switch a:hover { font-weight:600; color:var(--tone-ink);
+  background:var(--tone-bg-surface); border:none; box-shadow:0 1px 2px rgba(0,0,0,.08); }
+.pr-count { padding:0 4px; border-radius:10px; background:var(--tone-ink); color:var(--tone-bg-surface);
+  font:600 10px/16px system-ui; }
+.pr-count:empty { display:none }
+@media (min-width:961px) and (max-width:1250px) {
+  .sidebar .studio-switch { margin-inline:5px }
+  .sidebar .studio-switch a { font-size:11px }
+}
+"""
+
+BADGE_CLIENT = """
+function showActiveCount(n) {
+  document.querySelectorAll('.studio-switch .pr-count').forEach(el => el.textContent = n || '');
+}
+async function refreshActiveCount() {
+  if (document.hidden) return;
+  try {
+    const r = await fetch('/api/prs?counts=1');
+    if (r.ok) showActiveCount((await r.json()).counts.active);
+  } catch {} // Keep the last known count when offline.
+}
+window.addEventListener('focus', refreshActiveCount);
+window.addEventListener('pageshow', e => { if (e.persisted) refreshActiveCount(); });
+document.addEventListener('visibilitychange', refreshActiveCount);
+setInterval(refreshActiveCount, 20000);
 """
 
 
@@ -1139,7 +1302,7 @@ async function saveSnapshot(button) {
 """
 
 
-# All three views share the same compact navigation, touch targets and selection actions.
+# Manuscript views share the same compact navigation, touch targets and selection actions.
 MOBILE_STYLE = """
 .topbar .mobile-nav, .topbar .mobile-more, .nav-close, .nav-backdrop,
 #sel-bubble .sel-preview, #sel-bubble .sel-dismiss { display:none; }
@@ -1160,7 +1323,6 @@ MOBILE_STYLE = """
   aside.sidebar .sb-nav { min-height:96px; }
   body.nav-open aside.sidebar { display:flex; animation:slide-nav .18s ease-out; }
   body.nav-open .nav-backdrop { display:block; position:fixed; inset:0; background:var(--tone-scrim); z-index:54; }
-  .sidebar .studio-switch { grid-template-columns:1.2fr 1fr .8fr; }
   .sidebar .studio-switch a { white-space:normal; overflow-wrap:anywhere; height:auto; }
   @keyframes slide-nav { from { transform:translateX(-100%); } }
 }
@@ -1280,18 +1442,44 @@ MOBILE_STYLE = """
   .content-well .md-table-tools { height:36px; }
   .content-well :is(pre,.katex-display) { max-width:100%; overflow-x:auto; }
   .edit-panel, dialog.edit-panel { padding-inline:10px; min-width:0; }
-  .edit-panel textarea, .edit-panel .edit-mirror { padding:10px 8px 10px 40px; line-height:24px; }
-  .edit-mirror div { min-height:24px; }
-  .edit-mirror div:before { left:-40px; width:31px; }
-  .edit-foot { justify-content:flex-end; gap:6px; }
-  .edit-foot button { padding-inline:9px; font-size:13px; }
   .edit-row .edit-panel { position:sticky; left:0; width:calc(100vw - 62px); }
-  .stage-scroll { min-width:0; width:100%; scrollbar-gutter:auto; overscroll-behavior-x:contain;
-    -webkit-overflow-scrolling:touch; }
   #scrollport .stage-grid { --stage-pad:8px; padding-block:10px 60px; }
   .pdf-page-hdr { position:sticky; left:8px; width:min(100%,100vw - 18px); }
   .pdf-annot-badge { min-height:0; min-width:0; }
   .pdf-annot-badge::after { content:""; position:absolute; inset:-10px; }
+}
+"""
+
+
+POSITION_CLIENT = r"""
+// Ignore boot-time scroll and lifecycle events until the initial anchor is in place.
+let restoringPosition = true;
+function readPosition(key) {
+  try { return JSON.parse(localStorage.getItem(key)); }
+  catch { return null; }
+}
+
+function trackReadingPosition(save, ...scrollers) {
+  let timer, lastSave = -150;
+  function flush() {
+    clearTimeout(timer);
+    timer = null;
+    if (!restoringPosition) {
+      lastSave = performance.now();
+      save();
+    }
+  }
+  function schedule() {
+    if (restoringPosition || timer) return;
+    const remaining = 150 - (performance.now() - lastSave);
+    if (remaining > 0) timer = setTimeout(flush, remaining);
+    else flush();
+  }
+  // A document listener also tracks nested scrollports mounted after startup.
+  for (const el of scrollers) el.addEventListener('scroll', schedule, {passive:true, capture:el===document});
+  window.addEventListener('pagehide', flush);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
+  return flush;
 }
 """
 
@@ -1587,6 +1775,10 @@ EDIT_STYLE = """
 .para:not(.role-table):has(.edit-trigger) { padding-right:82px; }
 #md-snapshot { white-space:nowrap; }
 #md-versions { max-height:75vh; overflow:auto; }
+"""
+
+
+EDIT_PANEL_STYLE = """
 .edit-panel {
   color:var(--tone-ink); background:var(--tone-bg-surface); border:1px solid var(--tone-border-control);
   box-shadow:var(--tone-shadow-card); padding:14px; margin:8px 0 14px; border-radius:14px;
@@ -1623,7 +1815,15 @@ dialog.edit-panel textarea { min-height:42vh; max-height:59vh; }
 .edit-row > td[colspan] { padding:0 !important; }
 #toast.show:has(a) { pointer-events:auto; }
 #toast a { color:var(--tone-ink); margin-left:10px; text-decoration:underline; }
-@media(max-width:720px) { .edit-keys { display:none; } .edit-panel { padding:10px; } }
+@media(max-width:720px) {
+  .edit-keys { display:none; }
+  .edit-panel { padding:10px; }
+  .edit-panel textarea, .edit-panel .edit-mirror { padding:10px 8px 10px 40px; line-height:24px; }
+  .edit-mirror div { min-height:24px; }
+  .edit-mirror div:before { left:-40px; width:31px; }
+  .edit-foot { justify-content:flex-end; gap:6px; }
+  .edit-foot button { padding-inline:9px; font-size:13px; }
+}
 """
 
 
@@ -1665,6 +1865,33 @@ self.onmessage = async ({data: {isLatex, revision, payload}}) => {
 """
 
 
+EDIT_LINES = r"""
+function numberEditorLines(panel, input, start, onChange) {
+  const mirror = panel.querySelector('.edit-mirror');
+  function resize() {
+    const y = input.scrollTop;
+    input.style.height = 'auto';
+    input.style.height = input.scrollHeight + 'px';
+    input.scrollTop = y;
+    mirror.style.width = input.clientWidth + 'px';
+    mirror.replaceChildren(...input.value.split('\n').map((line, i) => {
+      const row = document.createElement('div');
+      row.dataset.line = start+i;
+      row.textContent = line;
+      return row;
+    }));
+    mirror.style.transform = 'translateY(' + -input.scrollTop + 'px)';
+  }
+  input.onscroll = () => mirror.style.transform = 'translateY(' + -input.scrollTop + 'px)';
+  input.oninput = () => { onChange(); resize(); };
+  const observer = new ResizeObserver(resize);
+  observer.observe(panel);
+  resize();
+  return observer;
+}
+"""
+
+
 EDIT_CLIENT = r"""
 (() => {
   const $ = id => document.getElementById(id);
@@ -1672,36 +1899,44 @@ EDIT_CLIENT = r"""
   const api = isLatex ? '/api/en/' : '/api/md/';
   const route = isLatex ? '/en' : '/';
   const base = $('sel-base').value, target = $('sel-target').value;
-  const from = target === 'live' ? base : target;
+  const latest = [...$('sel-target').options].map(o => o.value).filter(v => v !== 'live').at(-1);
   const fullLabel = isLatex ? '编辑整节 .tex' : '编辑整章';
-  const hint = target === 'live' ? '修改实时工作稿，历史快照保持不变' :
-    (isLatex ? '将修改实时 .tex 并切至 ' : '编辑将修改实时工作稿并切至 ') + from + ' → live';
+  const hint = target === 'live'
+    ? '保存将更新实时工作稿' + (latest ? '并同步至最新版本 ' + latest : '')
+    : target === latest
+      ? '保存将同步更新最新版本 ' + latest + ' 与实时工作稿（历史版本保持只读）'
+      : '历史版本只读；保存将更新实时工作稿并同步至最新版本 ' + latest;
   const storageKey = 'prs_edit_return_' + kind;
   let editor, opening = false;
 
   // Only navigation state crosses the reload. Never store manuscript text in browser storage.
-  function refresh(state, a = from, b = 'live') {
+  function refresh(state, a, b) {
     const url = route + '?' + new URLSearchParams({base:a, target:b});
     sessionStorage.setItem(storageKey, JSON.stringify({...state, url}));
     editor = null;
     location.assign(url);
   }
   function restore() {
-    const state = JSON.parse(sessionStorage.getItem(storageKey) || 'null');
-    sessionStorage.removeItem(storageKey);
+    let state;
+    try {
+      state = JSON.parse(sessionStorage.getItem(storageKey));
+      sessionStorage.removeItem(storageKey);
+    } catch { return; }
     if (!state || state.url !== location.pathname + location.search) return;
+    returningFromEdit = true;
     const {pid, chapter, top, scroll, message, pdf} = state;
     const position = () => {
       const anchor = pid ? getVisibleAnchor(pid) : $(chapter);
       window.scrollTo({top:anchor ? scrollY + anchor.getBoundingClientRect().top - top : scroll || 0,
         behavior:'instant'});
+      restoringPosition = false;
     };
     requestAnimationFrame(position);
     document.fonts.ready.then(position);
     showToast(message);
     if (pdf) {
       clearTimeout(toastTimer);
-      const redline = '/pdf?' + new URLSearchParams({mode:'redline', base, target:'live'});
+      const redline = '/pdf?' + new URLSearchParams({mode:'redline', base, target});
       for (const [url, label] of [['/pdf','查看 PDF'],[redline,'红线 Diff']]) {
         const link = document.createElement('a');
         link.href = url;
@@ -1755,8 +1990,7 @@ EDIT_CLIENT = r"""
         const result = await response.json();
         if (!response.ok) throw new Error(result.error);
         const id = result.version.id;
-        const prior = [...$('sel-target').options].map(o => o.value).filter(v => v !== 'live').at(-1);
-        refresh({message:'已保存快照 ' + id,scroll:scrollY}, prior || id, id);
+        refresh({message:'已保存快照 ' + id,scroll:scrollY}, latest || id, id);
       } catch (e) { showToast(e.message); button.disabled = false; }
     };
   }
@@ -1830,7 +2064,6 @@ EDIT_CLIENT = r"""
     const input = $('source-input'), save = $('edit-save'), build = $('edit-build');
     const cancel = $('edit-cancel'), merge = $('edit-merge');
     const error = panel.querySelector('.edit-error'), details = panel.querySelector('details');
-    const mirror = panel.querySelector('.edit-mirror');
     const start = block?.start_line || 1;
     const top = (anchor || section).getBoundingClientRect().top;
     const scroll = scrollY;
@@ -1853,25 +2086,9 @@ EDIT_CLIENT = r"""
       details.open = true;
     }
     if (draft != null) inspect('之前的草稿 · 请对照上方最新文件手动合并', draft);
-    function resize() {
-      const y = input.scrollTop;
-      input.style.height = 'auto';
-      input.style.height = input.scrollHeight + 'px';
-      input.scrollTop = y;
-      mirror.style.width = input.clientWidth + 'px';
-      mirror.replaceChildren(...input.value.split('\n').map((line, i) => {
-        const row = document.createElement('div');
-        row.dataset.line = start+i;
-        row.textContent = line;
-        return row;
-      }));
-      mirror.style.transform = 'translateY(' + -input.scrollTop + 'px)';
-    }
-    input.onscroll = () => mirror.style.transform = 'translateY(' + -input.scrollTop + 'px)';
-    input.oninput = () => { state.dirty = input.value !== original || draft != null; resize(); };
-    const observer = new ResizeObserver(resize);
-    observer.observe(panel);
-    resize();
+    const observer = numberEditorLines(panel, input, start, () => {
+      state.dirty = input.value !== original || draft != null;
+    });
     bubble.style.display = 'none';
     if (anchor && panel.getBoundingClientRect().bottom > innerHeight - 16) {
       panel.scrollIntoView({block:'center', behavior:'instant'});
@@ -1929,8 +2146,11 @@ EDIT_CLIENT = r"""
           throw new Error('源码已保存，PDF 编译失败。上次成功的 PDF 已保留，请修正后重试。');
         }
         const message = report ? '已保存并重编 PDF · ' + (report.pages || '?') + ' 页 · Overfull ' +
-          report.overfull_hbox : '已保存实时工作稿';
-        refresh({pid:anchor?.dataset.pid, chapter:section.id, scroll, top, message, pdf:!!report});
+          report.overfull_hbox : '已保存实时工作稿' + (result.latest ? '并同步至 ' + result.latest : '');
+        // Another tab may have created a new snapshot while the editor was open.
+        const historical = target !== 'live' && target !== result.latest;
+        refresh({pid:anchor?.dataset.pid, chapter:section.id, scroll, top, message, pdf:!!report},
+                historical ? target : base, historical ? result.latest || 'live' : target);
       } catch (e) {
         error.hidden = false;
         error.textContent = e.message;
@@ -1970,6 +2190,7 @@ EDIT_CLIENT = r"""
 
 
 MD_CLIENT = r"""
+let returningFromEdit = false;
 (() => {
   'use strict';
   const $ = id => document.getElementById(id);
@@ -2078,6 +2299,59 @@ MD_CLIENT = r"""
   empty.textContent = '当前版本之间没有改动';
   main.append(empty);
 
+  const positionKey = 'prs_doc_pos:' + (isLatex ? '/en' : '/');
+  trackReadingPosition(() => {
+    const line = offset();
+    const atLine = el => {
+      const rect = el.getBoundingClientRect();
+      return rect.bottom > line && rect.top < innerHeight;
+    };
+    const block = blocks.find(atLine);
+    const chapter = block?.closest('section.chap') || chapters.find(atLine);
+    const anchor = block || chapter;
+    const position = {pid:block?.dataset.pid || null, chapter:chapter?.id || null,
+      offset:anchor ? topOf(anchor) - line : 0, scrollY, ts:Date.now()};
+    try { localStorage.setItem(positionKey, JSON.stringify(position)); } catch {}
+  }, window);
+
+  // Run after KaTeX, active-view filtering, edit buttons and mobile controls.
+  // Any subsequent navigation or manual scroll owns the viewport.
+  let pendingAlignment;
+  async function restoreDocumentPosition(initial) {
+    if (initial && returningFromEdit) return;
+    pendingAlignment = null;
+    const hash = location.hash;
+    if (hash.startsWith('#note-')) {
+      await notesReady;
+      if (location.hash !== hash) return;
+      const note = ANNOTATIONS.find(a => a.id === hash.slice(6));
+      if (note && inPair(note)) jumpNote(note);
+      restoringPosition = false;
+      return;
+    }
+    const id = hash.slice(1);
+    // TeX sections have generated IDs. Also accept a one-based chapter link.
+    const chapter = chapters.find(el => el.id === id) ||
+      (isLatex && /^ch\d+$/.test(id) && chapters[Number(id.slice(2)) - 1]);
+    if (chapter && !visible(chapter)) window.toggleOnlyChanges(false);
+    const saved = initial && !chapter ? readPosition(positionKey) : null;
+    const block = saved?.pid && blocks.find(el => el.dataset.pid === saved.pid);
+    const anchor = chapter || block || chapters.find(el => el.id === saved?.chapter && visible(el));
+    const delta = Number.isFinite(saved?.offset) && (!saved.pid || block) ? saved.offset : 0;
+    const align = () => {
+      const y = anchor ? scrollY + topOf(anchor) - offset() - delta : saved?.scrollY;
+      if (Number.isFinite(y)) window.scrollTo({top:y, behavior:'instant'});
+    };
+    align();
+    restoringPosition = false;
+    const request = pendingAlignment = {y:scrollY};
+    document.fonts.ready.then(() => {
+      if (request !== pendingAlignment) return;
+      pendingAlignment = null;
+      if (request.y === scrollY) align();
+    });
+  }
+
   function scrollByOffset(distance, animate = false) {
     const smooth = animate && !reduced.matches && Math.abs(distance) < innerHeight * 2;
     window.scrollBy({ top:distance, behavior:smooth ? 'smooth' : 'instant' });
@@ -2131,6 +2405,7 @@ MD_CLIENT = r"""
     if (!frame) frame = requestAnimationFrame(syncPosition);
   }
   window.addEventListener('scroll', () => {
+    if (pendingAlignment && scrollY !== pendingAlignment.y) pendingAlignment = null;
     if (!touchUI()) bubble.style.display = 'none';
     schedulePosition();
   }, {passive:true});
@@ -2160,6 +2435,7 @@ MD_CLIENT = r"""
   $('md-next').onclick = () => step(1);
 
   function updateView() {
+    pendingAlignment = null;
     document.body.dataset.mdMode = mode;
     main.querySelector('.md-current')?.classList.remove('md-current');
     // Clean reading always shows the complete target, even after filtering a diff.
@@ -2680,12 +2956,9 @@ MD_CLIENT = r"""
   displayMode(mode);
   displayChanges(only);
   updateView();
-  readNotes().then(() => {
-    if (location.hash.startsWith('#note-')) {
-      const note = ANNOTATIONS.find(a => a.id === location.hash.slice(6));
-      if (note && inPair(note)) jumpNote(note);
-    }
-  }).catch(err => feedback(err.message,true));
+  const notesReady = readNotes().catch(err => feedback(err.message,true));
+  requestAnimationFrame(() => restoreDocumentPosition(true));
+  window.addEventListener('hashchange', () => restoreDocumentPosition(false));
 })();
 """
 
@@ -3040,12 +3313,13 @@ def render_html(base_v, target_v, all_vs, diff=None, labels=None, sources=None):
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{html.escape(doc_title)} · {tabs[route]} · {base_v} → {target_v}</title>
+<title>{html.escape(doc_title)} · {tabs[TAB_ROUTES[route]]} · {base_v} → {target_v}</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="stylesheet" href="/assets/katex/katex.min.css">
 <script src="/assets/katex/katex.min.js"></script>
 <script src="/assets/katex/auto-render.min.js"></script>
 <script>
+history.scrollRestoration = 'manual';
 (function() {{
   try {{
     var m = localStorage.getItem('tone_review_mode') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
@@ -3917,6 +4191,7 @@ kbd {{
 {MD_STYLE}
 {EN_STYLE if latex else ""}
 {EDIT_STYLE}
+{EDIT_PANEL_STYLE}
 {MOBILE_STYLE}
 </style>
 </head>
@@ -4036,6 +4311,7 @@ kbd {{
 const META = {meta_json};
 const EDIT = {edit_json};
 const isLatex = {json.dumps(latex)};
+{POSITION_CLIENT}
 {MOBILE_CLIENT}
 const desktopModeKey = isLatex ? 'prs_en_diff_mode' : 'prs_diff_mode';
 const modeKey = () => desktopModeKey + (phone.matches ? '_mobile' : '');
@@ -4283,9 +4559,11 @@ if (typeof ResizeObserver !== 'undefined') {{
 syncThemeUI();
 {SNAPSHOT_CLIENT if latex else ""}
 {MD_CLIENT}
+{EDIT_LINES}
 {EDIT_CLIENT}
 mobileControls(false, {json.dumps(not latex and has_source())});
 {THEME_SYNC}
+{BADGE_CLIENT}
 </script>
 </body>
 </html>'''
@@ -4299,12 +4577,13 @@ def render_pdf_html() -> str:
     limit = cfg.get("page_limit")
     hint = f"{venue} 正文上限 {limit} 页 · 总页数含参考文献及附录" if limit else ""
     fields = {
-        "SYNC": THEME_SYNC + SNAPSHOT_CLIENT,
+        "SYNC": THEME_SYNC + SNAPSHOT_CLIENT + BADGE_CLIENT,
         "SWITCH": studio_switch("/pdf", tabs),
-        "TAB": tabs["/pdf"],
+        "TAB": tabs["pdf"],
         "SWITCHSTYLE": SWITCH_STYLE,
         "MOBILESTYLE": MOBILE_STYLE,
         "MOBILECLIENT": MOBILE_CLIENT,
+        "POSITIONCLIENT": POSITION_CLIENT,
         "TITLE": html.escape(doc_title),
         "VENUE": html.escape(" · ".join(filter(None, [venue, "LaTeX PDF" if has_source() else "PDF"]))),
         "HINT": html.escape(hint.strip()),
@@ -4325,6 +4604,7 @@ PDF_HTML = r'''<!DOCTYPE html>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 
 <script>
+history.scrollRestoration = 'manual';
 (function() {
   try {
     var m = localStorage.getItem('tone_review_mode') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
@@ -4610,7 +4890,24 @@ aside.sidebar {
 }
 
 /* The paper and rail share a scrollport so large zoom levels never cover the rail. */
-.stage-scroll { flex: 1; overflow: auto; overflow-anchor: none; scrollbar-gutter: stable; }
+.stage-scroll {
+  flex: 1; min-width: 0; width: 100%; overflow: auto; overflow-anchor: none; scrollbar-gutter: stable;
+}
+#scrollport.pan-ready, #scrollport.pan-ready * { cursor: grab; }
+#scrollport.panning, #scrollport.panning * {
+  cursor: grabbing; user-select: none; -webkit-user-select: none;
+}
+@media (max-width: 720px) {
+  html, body { height: auto; }
+  .shell { height: auto; min-height: 100dvh; overflow: visible; }
+  .main-col { overflow: visible; }
+  /* With horizontal overflow, visible computes to auto on the other axis.
+     Size to all pages so vertical swipes reach the window. */
+  .stage-scroll {
+    flex: none; overflow-x: auto; overflow-y: visible; scrollbar-gutter: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+}
 .stage-grid { --rail-width: 300px; --stage-gap: 20px; --stage-pad: 24px; }
 .stage-grid {
   display: grid; grid-template-columns: minmax(max-content, 1fr) var(--rail-width);
@@ -5010,8 +5307,10 @@ import * as pdfjsLib from '/assets/pdfjs/pdf.min.mjs';
 pdfjsLib.GlobalWorkerOptions.workerSrc = '/assets/pdfjs/pdf.worker.min.mjs';
 
 const $ = id => document.getElementById(id);
+@@POSITIONCLIENT@@
 @@MOBILECLIENT@@
 const scrollport = $('scrollport');
+const topbar = document.querySelector('header.topbar');
 const column = $('pdf-column');
 const zoom = $('zoom-select');
 let PDF_DOC = null;
@@ -5463,10 +5762,101 @@ function setActiveAnnot(id) {
   document.querySelectorAll('[data-aid]').forEach(el => el.classList.toggle('active', el.dataset.aid === id));
 }
 
+// The PDF always pans horizontally inside the stage. On phones the window
+// scrolls vertically, with the visible reading area below the sticky toolbar.
+function pdfViewport() {
+  const port = scrollport.getBoundingClientRect();
+  const top = phone.matches ? topbar.getBoundingClientRect().bottom : port.top;
+  const height = phone.matches ? window.innerHeight - top : scrollport.clientHeight;
+  return { top, height, middle: top + height / 2, left: port.left, width: scrollport.clientWidth };
+}
+
+function pdfScrollY() {
+  return phone.matches ? window.scrollY : scrollport.scrollTop;
+}
+
+function scrollPdfTo(left, top, behavior = 'instant') {
+  if (phone.matches) {
+    scrollport.scrollTo({ left, behavior });
+    window.scrollTo({ top, behavior });
+  } else {
+    scrollport.scrollTo({ left, top, behavior });
+  }
+}
+
+function setupMousePan() {
+  const fields = 'input, textarea, select, [contenteditable]';
+  let space = false, drag = null, blockClick = false;
+
+  function endDrag() {
+    if (!drag) return;
+    const id = drag.id;
+    drag = null;
+    scrollport.classList.remove('panning');
+    if (scrollport.hasPointerCapture(id)) scrollport.releasePointerCapture(id);
+  }
+  function releaseSpace() {
+    space = false;
+    scrollport.classList.remove('pan-ready');
+    if (drag?.button === 0) endDrag();
+  }
+  document.addEventListener('keydown', e => {
+    if (e.code !== 'Space' || e.isComposing || e.ctrlKey || e.metaKey || e.altKey ||
+        e.target.closest(fields) || scrollport.closest('[inert]') || $('mobile-tools').open) return;
+    e.preventDefault();
+    space = true;
+    scrollport.classList.add('pan-ready');
+  });
+  document.addEventListener('keyup', e => { if (e.code === 'Space') releaseSpace(); });
+  document.addEventListener('focusin', e => { if (e.target.closest(fields)) releaseSpace(); });
+  window.addEventListener('blur', () => { releaseSpace(); endDrag(); });
+
+  // Capture before the stage's Shift/box handler and the browser's selection.
+  scrollport.addEventListener('pointerdown', e => {
+    blockClick = false;
+    if (e.pointerType !== 'mouse' || drawing || drag || e.target.closest(fields + ', button, a') ||
+        !(e.button === 1 || (space && e.button === 0))) return;
+    e.preventDefault();
+    e.stopPropagation();
+    blockClick = true;
+    hideSelBubble();
+    scrollport.setPointerCapture(e.pointerId);
+    drag = { id: e.pointerId, button: e.button, x: e.clientX, y: e.clientY,
+      left: scrollport.scrollLeft, top: pdfScrollY() };
+    scrollport.classList.add('panning');
+  }, true);
+  // Releasing Space before the mouse releases capture. The ensuing click
+  // would otherwise activate the highlight or margin card under the pointer.
+  scrollport.addEventListener('click', e => {
+    if (!blockClick || !e.detail) return;
+    blockClick = false;
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
+  scrollport.addEventListener('pointermove', e => {
+    if (e.pointerId !== drag?.id) return;
+    scrollPdfTo(drag.left + drag.x - e.clientX, drag.top + drag.y - e.clientY);
+  });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    scrollport.addEventListener(type, e => {
+      if (e.pointerId !== drag?.id) return;
+      e.stopPropagation();
+      endDrag();
+    });
+  }
+}
+
 function reveal(target, id) {
   if (!target) return showToast('原页面已不存在，请核对新版 PDF');
-  target.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
-    block: 'center', inline: 'nearest' });
+  const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
+  if (column.contains(target)) {
+    const view = pdfViewport();
+    const rect = target.getBoundingClientRect();
+    const dx = rect.left < view.left ? rect.left - view.left : Math.max(0, rect.right - view.left - view.width);
+    scrollPdfTo(scrollport.scrollLeft + dx, pdfScrollY() + rect.top + rect.height / 2 - view.middle, behavior);
+  } else {
+    target.scrollIntoView({ behavior, block: 'center', inline: 'nearest' });
+  }
   clearTimeout(pulseTimer);
   document.querySelectorAll('.pulse').forEach(el => el.classList.remove('pulse'));
   target.classList.add('pulse');
@@ -5497,7 +5887,10 @@ function focusMarginCard(id) {
 
 window.jumpToPage = p => {
   const card = column.querySelector(`.pdf-page-card[data-page="${p}"]`);
-  if (card) card.scrollIntoView({ block: 'start', inline: 'start' });
+  if (!card) return;
+  const rect = card.getBoundingClientRect();
+  const view = pdfViewport();
+  scrollPdfTo(scrollport.scrollLeft + rect.left - view.left, pdfScrollY() + rect.top - view.top - 16);
 };
 
 window.toggleDrawer = force => {
@@ -5782,30 +6175,94 @@ async function buildOutline(doc) {
   `).join('') || '<div class="sb-hint">未检测到章节标题</div>';
 }
 
-function readingPosition() {
-  if (!column.firstElementChild?.dataset.page) return null;
-  const middle = scrollport.getBoundingClientRect().top + scrollport.clientHeight / 2;
-  const card = [...column.children].find(el => el.getBoundingClientRect().bottom > middle) || column.lastElementChild;
-  const rect = card.getBoundingClientRect();
-  return { page: Number(card.dataset.page), offset: (middle - rect.top) / rect.height,
-    atTop: scrollport.scrollTop === 0, left: scrollport.scrollLeft };
+// The persistent anchor follows the top of the page card. Zoom and resize
+// separately preserve the center of the PDF stage (readingPosition below).
+const pageHash = /^#(?:p|page)=(-?\d+)$/i;
+const readingInset = 24;
+const pdfLine = () => pdfViewport().top + readingInset;
+const fraction = n => Math.min(1, Math.max(0, n || 0));
+
+// A short final page (especially at phone fit width) must be able to reach
+// the reading line, or a link to it gets saved as the preceding page.
+function fitLastPage(view) {
+  const last = column.lastElementChild;
+  if (!last?.dataset.page) return;
+  const padding = parseFloat(getComputedStyle(column.parentElement).paddingBottom);
+  const extra = view.height - readingInset - last.getBoundingClientRect().height - padding;
+  last.style.marginBottom = Math.max(0, extra) + 'px';
 }
 
+function pdfPositionKeys() {
+  const red = loadedContext.startsWith('redline:');
+  return ['prs_pdf_pos:' + (red ? loadedContext : 'clean:' + loadedContext),
+          'prs_pdf_pos:last:' + (red ? 'redline' : 'clean')];
+}
+
+const flushPdfPosition = trackReadingPosition(() => {
+  if (!PDF_DOC || pageObserver?.root !== observerRoot()) return;
+  const line = pdfLine();
+  const card = [...column.children].find(el => el.getBoundingClientRect().bottom > line)
+    || column.lastElementChild;
+  const rect = card.getBoundingClientRect();
+  const page = Number(card.dataset.page);
+  const width = scrollport.scrollWidth - scrollport.clientWidth;
+  const value = JSON.stringify({page, ratio:fraction((line - rect.top) / rect.height),
+    leftRatio:width > 0 ? fraction(scrollport.scrollLeft / width) : 0, ts:Date.now()});
+  try {
+    for (const key of pdfPositionKeys()) localStorage.setItem(key, value);
+  } catch { /* The page link still works when storage is full. */ }
+  const hash = '#p=' + page;
+  if (location.hash !== hash && (!location.hash || pageHash.test(location.hash))) {
+    history.replaceState(null, '', hash);
+  }
+}, scrollport, window);
+
+function restorePdfPosition() {
+  const explicit = pageHash.exec(location.hash);
+  const saved = pdfPositionKeys().map(readPosition).find(p => Number.isInteger(p?.page) && p.page > 0);
+  const page = Math.max(1, Math.min(pages.length, explicit ? Number(explicit[1]) : saved?.page || 1));
+  const same = saved?.page === page;
+  const rect = column.children[page - 1].getBoundingClientRect();
+  const top = pdfScrollY() + rect.top - pdfLine() + (same ? fraction(saved.ratio) * rect.height : 0);
+  const left = same ? fraction(saved.leftRatio) * (scrollport.scrollWidth - scrollport.clientWidth) : 0;
+  scrollPdfTo(left, top);
+}
+
+window.addEventListener('hashchange', () => {
+  if (!restoringPosition && PDF_DOC && pageHash.test(location.hash)) restorePdfPosition();
+});
+
+function readingPosition() {
+  if (!column.firstElementChild?.dataset.page) return null;
+  const { middle } = pdfViewport();
+  const card = [...column.children].find(el => el.getBoundingClientRect().bottom > middle) || column.lastElementChild;
+  const rect = card.lastElementChild.getBoundingClientRect();
+  return { page: Number(card.dataset.page), offset: (middle - rect.top) / rect.height,
+    atTop: pdfScrollY() <= 0, left: scrollport.scrollLeft };
+}
+
+const observerRoot = () => phone.matches ? null : scrollport;
+let lastPosition;
 function updateCurrentPage() {
+  // A media query change may reset the old scroller before resizeView runs.
+  if (pageObserver && pageObserver.root !== observerRoot()) return;
   const pos = readingPosition();
   if (!pos) return;
+  lastPosition = pos;
   $('cur-page-lbl').textContent = 'P' + pos.page;
   document.querySelectorAll('.page-chip').forEach(c => c.classList.toggle('active', Number(c.dataset.page) === pos.page));
 }
 
 let scrollFrame;
-scrollport.addEventListener('scroll', () => {
+function onPdfScroll() {
   if (!touchUI()) hideSelBubble();
   if (!scrollFrame) scrollFrame = requestAnimationFrame(() => {
     scrollFrame = null;
     updateCurrentPage();
   });
-}, { passive: true });
+}
+scrollport.addEventListener('scroll', onPdfScroll, { passive: true });
+window.addEventListener('scroll', onPdfScroll, { passive: true });
 
 // Reserve every page immediately for instant navigation and stable rail anchors.
 // Only retain HiDPI bitmaps near the viewport, including during a rapid zoom.
@@ -5884,8 +6341,8 @@ async function paintPage(stage) {
   }
 }
 
-function renderAllPages(anchor = null) {
-  const pos = readingPosition();
+function renderAllPages(anchor = null, restore = false) {
+  const pos = pageObserver && pageObserver.root !== observerRoot() ? lastPosition : readingPosition();
   const generation = ++viewGeneration;
   pageObserver?.disconnect();
   for (const stage of renders.keys()) releasePage(stage);
@@ -5914,27 +6371,37 @@ function renderAllPages(anchor = null) {
   });
   column.replaceChildren(...cards);
   renderAllAnnotations();
+  const view = pdfViewport();
+  fitLastPage(view);
   if (anchor) {
     const stage = cards[anchor.page - 1].lastElementChild;
     const rect = stage.getBoundingClientRect();
-    const port = scrollport.getBoundingClientRect();
-    scrollport.scrollLeft += rect.left + anchor.x * rect.width - port.left - scrollport.clientWidth / 2;
-    scrollport.scrollTop += rect.top + anchor.y * rect.height - anchor.clientY;
+    scrollPdfTo(scrollport.scrollLeft + rect.left + anchor.x * rect.width - view.left - view.width / 2,
+      pdfScrollY() + rect.top + anchor.y * rect.height - anchor.clientY);
+  } else if (restore) {
+    restorePdfPosition();
   } else if (pos) {
-    const rect = cards[Math.min(pos.page, pages.length) - 1].getBoundingClientRect();
-    scrollport.scrollTop = pos.atTop ? 0 : scrollport.scrollTop + rect.top - scrollport.getBoundingClientRect().top
-      + rect.height * pos.offset - scrollport.clientHeight / 2;
-    scrollport.scrollLeft = pos.left;
+    const rect = cards[Math.min(pos.page, pages.length) - 1].lastElementChild.getBoundingClientRect();
+    scrollPdfTo(pos.left, pos.atTop ? 0 : pdfScrollY() + rect.top + rect.height * pos.offset - view.middle);
   }
-  updateCurrentPage();
   pageObserver = new IntersectionObserver(entries => {
     if (generation !== viewGeneration) return;
     for (const entry of entries) {
       if (entry.isIntersecting) paintPage(entry.target);
       else releasePage(entry.target);
     }
-  }, { root: scrollport, rootMargin: '850px 0px' });
-  for (const card of cards) pageObserver.observe(card.lastElementChild);
+  }, { root: observerRoot(), rootMargin: '850px 0px' });
+  // Start the visible bitmaps now, before the observer's first asynchronous delivery.
+  const bottom = view.top + view.height;
+  for (const card of cards) {
+    const stage = card.lastElementChild;
+    pageObserver.observe(stage);
+    if (restore) {
+      const rect = card.getBoundingClientRect();
+      if (rect.bottom > view.top && rect.top < bottom) paintPage(stage);
+    }
+  }
+  updateCurrentPage();
 }
 
 const ver = $('pdf-ver'), base = $('pdf-base'), target = $('pdf-target');
@@ -5966,7 +6433,8 @@ async function initVersions() {
     versions = await response.json();
   }
   const ids = versions.map(v => v.id);
-  const [from, to] = ids.length > 2 ? ids.slice(-3, -1) : [ids[0], 'live'];
+  const changed = !query.has('base') && !query.has('target') && versions.at(-1).differs_from_latest;
+  const [from, to] = changed ? ids.slice(-2) : ids.length > 2 ? ids.slice(-3, -1) : [ids[0], 'live'];
   for (const select of [ver, base, target]) {
     for (const v of versions.slice().reverse()) {
       const option = new Option(v.id === 'live' ? '最新 (live)' : v.id, v.id);
@@ -6022,11 +6490,12 @@ async function openOriginal(context, id) {
   toggleDrawer(false);
   for (const [select, value] of refs) select.value = value;
   pdfMode = red ? 'redline' : 'clean';
-  if (await loadPdfDocument()) jumpToAnnot(id);
+  if (await loadPdfDocument(false, id)) jumpToAnnot(id);
 }
 
 function showPdfError(message, log) {
   pageObserver?.disconnect();
+  pageObserver = lastPosition = null;
   ++viewGeneration;
   for (const stage of renders.keys()) releasePage(stage);
   drawing?.();
@@ -6048,7 +6517,7 @@ function showPdfError(message, log) {
   renderAllAnnotations();
 }
 
-async function loadPdfDocument(force = false) {
+async function loadPdfDocument(force = false, annotationId = null) {
   // Leave the current document readable while compiling. Its annotations keep
   // their original context until the replacement PDF and every page are ready.
   const number = ++loadNumber;
@@ -6057,7 +6526,15 @@ async function loadPdfDocument(force = false) {
   const context = red ? 'redline:' + params.base + '->' + params.target : params.ver;
   const query = new URLSearchParams(params);
   const url = '/api/pdf/file?' + query;
-  history.replaceState(null, '', '/pdf?' + query);
+  // Keep incoming deep links on boot. A page hash from the previous version
+  // must not override the new version's own position.
+  const switching = PDF_DOC && context !== loadedContext;
+  if (switching) {
+    flushPdfPosition();
+    restoringPosition = true;
+  }
+  const hash = switching && pageHash.test(location.hash) ? '' : location.hash;
+  history.replaceState(null, '', '/pdf?' + query + hash);
   syncControls();
   $('btn-redline').disabled = red;
   $('pdf-download').removeAttribute('href');
@@ -6105,7 +6582,8 @@ async function loadPdfDocument(force = false) {
     $('meta-pages').textContent = doc.numPages + ' 页';
     $('meta-mtime').textContent = meta.mtime_str || new Date(meta.mtime*1000).toLocaleString('zh-CN',{hour12:false});
     buildSidebarNav(doc.numPages);
-    renderAllPages();
+    renderAllPages(null, (!old || switching) && !annotationId);
+    restoringPosition = false;
     $('outline-list').textContent = '正在读取目录…';
     buildOutline(doc).catch(() => {
       if (doc === PDF_DOC) $('outline-list').textContent = '无法读取目录';
@@ -6164,16 +6642,23 @@ let resizeTimer;
 function resizeView() {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
-    if (pages.length && (devicePixelRatio !== renderDpr || Math.abs(computeScale() - CURRENT_SCALE) > 0.0001)) {
+    if (pages.length && (pageObserver?.root !== observerRoot() ||
+        devicePixelRatio !== renderDpr || Math.abs(computeScale() - CURRENT_SCALE) > 0.0001)) {
       renderAllPages();
-    } else layoutMarginCards();
+    } else {
+      fitLastPage(pdfViewport());
+      layoutMarginCards();
+      updateCurrentPage();
+    }
   }, 120);
 }
 new ResizeObserver(resizeView).observe(scrollport);
+phone.addEventListener('change', resizeView);
 window.addEventListener('resize', resizeView);
 document.fonts.ready.then(layoutMarginCards);
 
 mobileControls(true);
+setupMousePan();
 setZoom(ZOOM_MODE);
 try {
   await Promise.all([loadAnnotations(), initVersions()]);
@@ -6184,6 +6669,1421 @@ try {
 </script>
 </body>
 </html>'''
+
+
+def render_pr_html(pr_id=None, unavailable=None):
+    cfg = load_config()
+    labels = tab_labels(cfg)
+    route = unavailable or "/prs"
+    fields = {
+        "TITLE": html.escape(cfg.get("title") or "Paper Review Studio"),
+        "LABEL": labels[TAB_ROUTES[route]], "EMBLEM": TONE_EMBLEM, "SWITCH": studio_switch(route, labels),
+        "STYLE": SWITCH_STYLE + PR_STYLE + EDIT_PANEL_STYLE, "SYNC": THEME_SYNC + BADGE_CLIENT,
+        "SUN": ICON_SUN, "MOON": ICON_MOON, "ID": json.dumps(pr_id),
+        "PDF": html.escape(PDF_PATH.name if PDF_PATH else "main.pdf"),
+        "WORKSPACE": hashlib.sha256(os.fsencode(Path(WORKSPACE).resolve())).hexdigest()[:16],
+        "CLIENT": POSITION_CLIENT + EDIT_LINES + PR_CLIENT if not unavailable else "",
+        "EDITOR": EDIT_TEMPLATE if pr_id else "",
+        "CONTENT": ('<section class="box pad">请使用 --paper-dir 指定 LaTeX 稿件，或用 --pdf 打开 PDF。</section>'
+                    if unavailable else '<div class="quiet">加载中…</div>'),
+    }
+    return re.sub(r"@@([A-Z]+)@@", lambda match: fields[match[1]], PR_HTML)
+
+
+PR_HTML = r'''<!doctype html>
+<html lang="zh-CN" data-tone-mode="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>@@TITLE@@ · @@LABEL@@</title>
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="/assets/katex/katex.min.css">
+<script>
+history.scrollRestoration = 'manual';
+try {
+  const root = document.documentElement;
+  root.dataset.toneMode = localStorage.getItem('tone_review_mode') || (matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light');
+  root.dataset.toneAccent = localStorage.getItem('tone_review_accent') || 'obsidian';
+} catch {}
+</script>
+<style>@@STYLE@@</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="row brand">@@EMBLEM@@<strong>@@TITLE@@</strong></div>
+  <button id="drawer" aria-label="文件列表" aria-expanded="false" hidden>☰</button>
+  @@SWITCH@@
+  <button id="theme" aria-label="切换主题">@@SUN@@@@MOON@@</button>
+</header>
+<main id="app" data-pdf="@@PDF@@" data-workspace="@@WORKSPACE@@">@@CONTENT@@</main>
+<div id="shade" hidden></div>
+<dialog id="panel" aria-labelledby="panel-title"></dialog>
+@@EDITOR@@
+<div id="toast" role="status" hidden></div>
+<script src="/assets/katex/katex.min.js"></script>
+<script src="/assets/katex/auto-render.min.js"></script>
+<script type="module">
+const id = @@ID@@;
+function syncThemeUI() {
+  document.querySelector('#theme').title = document.documentElement.dataset.toneMode==='dark'?'浅色':'深色';
+}
+document.querySelector('#theme').onclick = () => {
+  const root = document.documentElement;
+  root.dataset.toneMode = root.dataset.toneMode==='dark'?'light':'dark';
+  try { localStorage.setItem('tone_review_mode',root.dataset.toneMode); } catch {}
+  syncThemeUI();
+};
+syncThemeUI();
+@@SYNC@@
+@@CLIENT@@
+</script>
+</body>
+</html>'''
+
+
+PR_STYLE = """
+:root {
+  --bar-height:60px; --tabs-height:42px;
+  --bg:#f8f8f6; --surface:#fff; --ink:#21211f; --muted:#686863; --edge:#deded8; --soft:#f2f2ee;
+  --green:#126644; --red:#af2938; --amber:#875104; --purple:#7743b7; --blue:#245a9e;
+  --tone-bg-surface:var(--surface); --tone-ink:var(--ink); --tone-ink-muted:var(--muted);
+  --tone-accent:var(--green); --tone-border-strong:var(--edge); --tone-rail:var(--soft);
+  --mono:ui-monospace,SFMono-Regular,Menlo,monospace;
+  --tone-font-mono:var(--mono); --tone-font-sans:system-ui,sans-serif; --tone-ink-secondary:var(--muted);
+  --tone-border-control:var(--edge); --tone-bg-input:var(--bg); --tone-bg-subtle:var(--soft);
+  --tone-danger-ink:var(--red);
+}
+:root[data-tone-mode=dark] {
+  color-scheme:dark; --bg:#171716; --surface:#20201e; --ink:#f0f0eb; --muted:#b2b2aa; --edge:#3c3c38;
+  --soft:#2b2b28; --green:#78daa8; --red:#ff9095; --amber:#ffc167; --purple:#c7a0ff; --blue:#94c4ff;
+}
+* { box-sizing:border-box }
+[hidden], [data-tone-mode=dark] #theme svg+svg, [data-tone-mode=light] #theme svg:first-child { display:none!important }
+body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  overflow-wrap:anywhere; -webkit-text-size-adjust:100% }
+:is(button,input,textarea,select) { font:inherit; color:inherit; accent-color:var(--green) }
+input:not([type=checkbox],[type=radio]), textarea, select, button {
+  background:var(--surface); border:1px solid var(--edge); border-radius:8px; padding:5px 11px; min-height:34px; max-width:100% }
+input:is([type=checkbox],[type=radio]) { width:16px; height:16px; margin:0; vertical-align:middle; flex:none }
+textarea { width:100%; resize:vertical; display:block; margin:10px 0 }
+button, summary, label, input:is([type=checkbox],[type=radio]) { cursor:pointer }
+button { font-weight:550; font-size:13px; touch-action:manipulation }
+button:disabled { opacity:.5; cursor:default }
+button:hover:enabled, button[aria-pressed=true], .file-link:hover { background:var(--soft) }
+button[aria-pressed=true] { border-color:var(--muted) }
+button.primary { background:#18774c; color:white; border-color:#14613f }
+button.primary:hover:enabled { background:#105d3b }
+button.request { background:color-mix(in srgb,var(--amber) 10%,var(--surface)); color:var(--amber) }
+button.flat { border-color:transparent; background:transparent; padding:3px 6px }
+a { text-decoration:none; color:var(--blue) }
+a:hover { text-decoration:underline }
+h1,h2,h3,p { margin:0 }
+h1 { font-size:clamp(22px,2.2vw,32px); letter-spacing:-.03em; line-height:1.3 }
+h2 { font-size:17px } h3 { font-size:15px }
+pre,code { font:12.5px/1.6 var(--mono) }
+pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:340px; overflow:auto; background:var(--soft); padding:12px; border-radius:7px }
+.row { display:flex; align-items:center; flex-wrap:wrap; gap:8px }
+.row>* { min-width:0 }
+.push { margin-left:auto }
+.topbar { height:var(--bar-height); position:sticky; top:0; z-index:12; background:var(--surface); border-bottom:1px solid var(--edge);
+  display:flex; align-items:center; gap:14px; padding:0 clamp(16px,4vw,64px) }
+.topbar .studio-switch { width:min(355px,60vw); margin:0 0 0 auto }
+.topbar button { display:grid; place-items:center; width:36px; height:36px; padding:0 }
+.brand { min-width:0; flex-wrap:nowrap }
+.brand strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+#drawer { display:none }
+main { max-width:1320px; margin:26px auto; padding:0 26px 80px }
+main.list { max-width:1080px }
+.quiet, .meta { color:var(--muted) }
+.meta { font-size:13px }
+.box,dialog { background:var(--surface); border:1px solid var(--edge); border-radius:12px; color:inherit }
+.pad { padding:18px }
+.gap { margin-top:14px }
+.good,.open { color:var(--green) } .bad { color:var(--red) } .warn,.changes_requested { color:var(--amber) }
+.merged { color:var(--purple) } .info { color:var(--blue) } .closed { color:var(--muted) }
+.chip,.notice { background:color-mix(in srgb,currentColor 9%,var(--surface)); border-radius:8px }
+.chip { font-size:12px; font-weight:600; padding:2px 8px; border-radius:20px; display:inline-block; vertical-align:middle }
+.notice { padding:12px 14px; font-size:13px }
+.notice pre { color:var(--ink) }
+.stat { font:600 12px var(--mono); white-space:nowrap }
+.filters { margin:22px 0 14px }
+.filters button { border-radius:25px }
+.filters button[aria-pressed=true] { background:var(--ink); color:var(--surface) }
+#search { flex:1; max-width:320px; margin-left:auto; min-width:180px }
+#rows article { padding:18px 20px; display:flex; align-items:baseline; gap:14px }
+#rows article+article { border-top:1px solid var(--edge) }
+#rows article:hover { background:color-mix(in srgb,var(--soft) 45%,transparent) }
+#rows h2 a { color:var(--ink) }
+#rows h2 a:hover { color:var(--blue) }
+#rows article>div { min-width:0 }
+#rows .meta { margin-top:6px }
+.empty { padding:52px 16px; text-align:center }
+.heading { margin:12px 0 }
+.history { font-size:13px; margin:6px 0 }
+.history li { margin-top:5px }
+.summary { padding:16px 20px }
+.summary>div { max-height:250px; overflow:auto; margin-top:6px }
+.summary :is(ul,ol,p,h2,h3) { margin:4px 0 }
+.summary code, .md-code { background:var(--soft); padding:2px 4px; border-radius:4px }
+.tabs { display:flex; gap:18px; border-bottom:1px solid var(--edge); margin:18px 0;
+  position:sticky; top:var(--bar-height); height:var(--tabs-height); z-index:5; background:var(--bg) }
+.tabs button { border:0; background:none!important; border-bottom:2px solid transparent; border-radius:0;
+  color:var(--muted); padding:9px 3px }
+.tabs button[aria-pressed=true] { color:var(--ink); border-bottom-color:var(--green) }
+.layout { display:grid; grid-template-columns:260px minmax(0,1fr); gap:18px; align-items:start }
+.tree { position:sticky; top:calc(var(--bar-height) + var(--tabs-height) + 14px); padding:10px;
+  max-height:calc(100dvh - var(--bar-height) - var(--tabs-height) - 40px); overflow:auto }
+.tree .row { padding:5px; gap:6px; flex-wrap:nowrap }
+.file-link { display:flex; align-items:center; flex:1; gap:6px; padding:5px; border:none; font-size:12px; text-align:left }
+.file-link .path { flex:1 }
+.dot { width:7px; height:7px; border-radius:50%; background:currentColor; flex:none }
+.tools { position:sticky; top:calc(var(--bar-height) + var(--tabs-height)); z-index:4; background:var(--bg); padding:8px 0; gap:5px }
+.files { min-width:0 }
+.card { margin:10px 0 20px; scroll-margin-top:160px }
+.card-head { background:var(--soft); padding:9px 12px; border-radius:12px; gap:7px }
+.card-head [data-do=fold] { text-align:left; flex:1; border-color:transparent; background:transparent; padding:3px; font:600 13px/1.5 var(--mono) }
+.card-head .file-edit { color:var(--blue); font-size:12px }
+.card .edit-panel { margin:10px; border-color:var(--green); scroll-margin-top:180px }
+.card .edit-panel.full textarea { min-height:36dvh }
+.edit-panel .edit-note { width:100%; margin:0 0 10px }
+.card .edit-error { scroll-margin-top:180px }
+.edit-foot { justify-content:flex-end }
+.tabs .outdated::after { content:' · 已过期'; color:var(--amber); font-size:11px }
+.card-body { border-top:1px solid var(--edge) }
+.card-body>.notice { margin:10px }
+.anchor { scroll-margin-top:165px }
+.anchor.current { outline:2px solid var(--blue); outline-offset:-2px }
+.block { padding:12px 14px; border-bottom:1px solid var(--edge) }
+.block .line-label { font-size:12px; color:var(--muted); margin-bottom:3px }
+.block button { min-height:28px; color:var(--blue) }
+.split { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:22px }
+.prose { font:16px/1.75 Georgia,"Songti SC",serif; min-width:0; overflow:auto }
+.prose :is(h1,h2,h3,.md-h1,.md-h2,.md-h3) { font:600 1.15em/1.6 system-ui }
+.prose table { border-collapse:collapse; font-size:14px }
+.prose :is(th,td) { padding:5px 9px; border:1px solid var(--edge) }
+.prose .katex-display { overflow:auto hidden }
+ins,del { text-decoration:none; border-radius:3px }
+ins { background:color-mix(in srgb,var(--green) 24%,transparent) }
+del { background:color-mix(in srgb,var(--red) 23%,transparent); text-decoration:line-through }
+.hunk { background:color-mix(in srgb,var(--blue) 9%,transparent); color:var(--blue); font:12px/2 var(--mono); padding:2px 16px }
+.line { display:grid; grid-template-columns:4em 4em 30px 1.5em minmax(0,1fr); align-items:start; font:12px/24px var(--mono); padding:0 5px }
+.line.add { background:color-mix(in srgb,var(--green) 10%,transparent) }
+.line.del { background:color-mix(in srgb,var(--red) 10%,transparent) }
+.line code { white-space:pre-wrap; font:inherit }
+.line button { min-height:22px; padding:0; width:24px; color:var(--blue); line-height:20px; font-size:16px }
+.thread,.composer { margin:10px; padding:12px; border:1px solid var(--edge); border-left:3px solid var(--blue); border-radius:8px }
+.thread.resolved { border-left-color:var(--edge); color:var(--muted) }
+.thread p, .thread blockquote { margin:6px 0; white-space:pre-wrap }
+.thread blockquote { padding-left:10px; border-left:2px solid var(--edge); color:var(--muted); max-height:80px; overflow:auto }
+dialog { width:min(540px,94vw); padding:22px; max-height:88dvh; overflow:auto }
+dialog::backdrop,#shade { background:#1118 }
+dialog label { display:block; padding:6px 0 }
+dialog input[type=text] { width:100% }
+#toast { position:fixed; z-index:50; bottom:20px; left:50%; transform:translateX(-50%); background:var(--ink);
+  color:var(--surface); padding:10px 18px; border-radius:12px; max-width:90vw }
+.pdf-port { width:100%; overflow:auto; background:var(--soft); border-radius:10px; touch-action:pan-x pan-y pinch-zoom }
+.sheet { position:relative; margin:12px auto; background:white; box-shadow:0 1px 4px #0002 }
+.sheet canvas { display:block; width:100%; height:100% }
+@media(max-width:960px) {
+  .layout { grid-template-columns:210px minmax(0,1fr); gap:10px }
+  .tree { padding:4px }
+  .tabs small { display:none }
+}
+@media(max-width:720px) {
+  :root { --bar-height:52px; --tabs-height:40px }
+  .brand { display:none }
+  .topbar { height:var(--bar-height); gap:6px; padding:0 8px; flex-wrap:nowrap }
+  .topbar .studio-switch { flex:1; min-width:0; width:auto }
+  .topbar .studio-switch a { height:36px }
+  #drawer { display:grid; font-size:18px }
+  main { margin:14px auto; padding:0 10px 55px }
+  :is(input:not([type=checkbox],[type=radio]),textarea,select) { font-size:16px }
+  button { min-height:36px }
+  .layout { display:block }
+  .tree { display:none; position:fixed; z-index:32; inset:0 auto 0 0; width:min(340px,88vw); max-height:100dvh; padding:12px }
+  body.drawer-open { overflow:hidden }
+  .drawer-open .tree { display:block }
+  #shade { position:fixed; z-index:31; inset:0 }
+  .tools { gap:4px }
+  .tools :is(button,select),.filters button { padding:5px 7px; font-size:12px }
+  .filters,.tabs { gap:6px; margin:12px 0 }
+  .filters { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .filters #search { grid-column:1/-1 }
+  .tabs button { flex:1; font-size:12px }
+  #search { order:-1; max-width:none; width:100%; flex-basis:100%; margin-bottom:6px }
+  #rows article { display:block; padding:14px }
+  #rows article>div { margin-top:6px }
+  .decision { gap:5px; padding:10px }
+  .decision button { padding:5px 8px; font-size:12px }
+  .line { grid-template-columns:2.6em 2.6em 32px 1em minmax(0,1fr); font-size:11px; line-height:32px }
+  .line button { min-height:30px; width:28px }
+  .pad,.summary { padding:12px }
+  .card-head { padding:7px; gap:4px }
+  .card-head [data-do=fold] { flex-basis:65% }
+  .card .edit-panel { margin:6px }
+  .card .edit-panel :is(textarea,.edit-mirror) { font-size:16px; max-height:38dvh }
+  .card .edit-panel .edit-mirror { max-height:none }
+  .card :is(.edit-panel button,.edit-note,.file-edit,.edit-trigger,.resolve-edit) { min-height:44px }
+  .card .edit-foot button { flex:auto }
+  .card #edit-build { flex-basis:100% }
+  .tabs .outdated::after { content:' •' }
+  .block { padding:9px }
+}
+"""
+
+
+# Keep large diff payloads and JSON parsing off the UI thread. The worker
+# reports HTTP preconditions (409/412/422) to the caller with their full body.
+PR_WORKER = br"""
+self.onmessage = async ({data:{key,url,data,headers}}) => {
+  try {
+    const response = await fetch(url, data===undefined ? {} : {
+      method:'POST', headers:{'Content-Type':'application/json',...headers}, body:JSON.stringify(data)
+    });
+    const result = await response.json();
+    postMessage({key,result,code:response.status});
+  } catch(err) {
+    postMessage({key,result:{ok:false,error:err.message},code:0});
+  }
+};
+"""
+
+
+PR_CLIENT = r"""
+const $ = selector => document.querySelector(selector);
+const all = selector => [...document.querySelectorAll(selector)];
+const app = $('#app'), panel = $('#panel'), phone = matchMedia('(max-width:720px)');
+const initialTitle=document.title;
+const api = '/api/prs' + (id ? '/' + id : '');
+const positionKey = 'prs_pr_pos:' + app.dataset.workspace + ':' + location.pathname.replace(/\/$/, '');
+const stored = readPosition(positionKey);
+const audit = stored && typeof stored==='object' && !Array.isArray(stored) ? stored : {};
+function remember(fields) {
+  Object.assign(audit,fields);
+  try { localStorage.setItem(positionKey,JSON.stringify(audit)); } catch { /* Keep in-memory tab positions. */ }
+}
+const pageHash = /^#(?:p|page)=(-?\d+)$/i;
+const fileHash = /^#file-\d+$/;
+const readingLine = () => $('.topbar').offsetHeight + $('.tabs').offsetHeight + $('.tools').offsetHeight;
+const flushPosition = trackReadingPosition(()=>{
+  if (!id) remember({scrollY});
+  else if (tab==='files') remember({files:editing?.position || filePosition()});
+  else viewer?.save();
+}, window, document);
+window.addEventListener('beforeunload',flushPosition);
+const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => (
+  {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+const date = value => new Date(value).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'});
+const chip = (text, tone='quiet') => `<span class="chip ${tone}">${esc(text)}</span>`;
+const states = {open:'Open', changes_requested:'Changes Requested', merged:'Merged', closed:'Closed'};
+const active = p => ['open','changes_requested'].includes(p.status);
+const status = p => chip(states[p.status], p.status);
+const conflicts = {clean:['Clean','good'], auto_mergeable:['可三方合并','info'], conflict:['存在冲突','bad'],
+  already_applied:['已同步','quiet'], historical:['历史 Diff','quiet']};
+const indicator = key => key ? chip(...conflicts[key]) : '';
+const stats = f => `<span class="stat"><span class="good">+${f.added}</span> <span class="bad">−${f.deleted}</span></span>`;
+const byline = p => `<span class="meta">${esc(p.author)}${p.source_session?' · Session '+esc(p.source_session):''} · ${date(p.updated_at)}</span>`;
+const btn = (action,label,attrs='') => `<button data-do="${action}" ${attrs}>${label}</button>`;
+const toggle = (action,label,on) => btn(action,label,`aria-pressed="${on}"`);
+let toastTimer;
+function toast(text) {
+  $('#toast').textContent = text;
+  $('#toast').hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(()=>$('#toast').hidden=true,3500);
+}
+const transport=new Worker('/assets/pr-worker.js');
+const pending=new Map();
+let sequence=0;
+transport.onmessage=({data:{key,result,code}})=>{
+  const {resolve,reject}=pending.get(key);
+  pending.delete(key);
+  if (result.ok) resolve(result);
+  else reject(Object.assign(new Error(result.error||'请求失败'),{result,code}));
+};
+transport.onerror=()=>{
+  pending.forEach(({reject})=>reject(new Error('无法读取 PR')));
+  pending.clear();
+};
+function request(path='', data, headers={}) {
+  return new Promise((resolve,reject)=>{
+    const key=++sequence;
+    pending.set(key,{resolve,reject});
+    transport.postMessage({key,url:api+path,data,headers});
+  });
+}
+
+async function list() {
+  const {prs,counts} = await request();
+  const labels = {active:'待审 Active',merged:'已合并 Merged',closed:'已关闭 Closed',all:'全部 All'};
+  let filter = Object.keys(labels).includes(audit.filter) ? audit.filter : 'active';
+  app.className = 'list';
+  app.innerHTML = `<h1>Pull requests</h1>
+    <div class="row filters">${Object.entries(labels).map(([key,label]) =>
+      `<button data-filter="${key}" aria-pressed="${filter===key}">${label} · ${counts[key]}</button>`).join('')}
+      <input id="search" type="search" placeholder="搜索标题、作者或文件…" aria-label="搜索 PR"></div>
+    <div class="box" id="rows"></div>`;
+  function draw() {
+    const needle = $('#search').value.trim().toLowerCase();
+    const visible = prs.filter(p => (filter==='all'||(filter==='active'?active(p):p.status===filter)) &&
+      [p.title,p.author,...Object.keys(p.files)].some(t=>t.toLowerCase().includes(needle)));
+    $('#rows').innerHTML = visible.map(p => `<article>
+      <div>${status(p)}</div>
+      <div><h2><a href="/prs/${p.id}"><span class="quiet">#${p.number}</span> ${esc(p.title)}</a> ${chip('rev '+p.current_rev)}</h2>
+      <div class="meta">${byline(p)}</div></div>
+      <div class="row push meta">${Object.keys(p.files).length} files ${stats(p.revisions.at(-1))}
+      ${chip(p.open_comments+' 未解决')} ${indicator(p.overall_status)}</div></article>`).join('') ||
+      `<div class="empty"><h2>${prs.length?'没有匹配的 PR':'还没有 PR'}</h2>
+      <p class="quiet">仅当用户明确要求提交 PR 或审阅提案时，代理才使用 <code>scripts/submit_pr.py</code> 提交。默认不创建 PR。</p></div>`;
+  }
+  const search = $('#search');
+  search.value = typeof audit.search==='string' ? audit.search : '';
+  function update() {
+    draw();
+    remember({filter,search:search.value,scrollY});
+  }
+  search.oninput = update;
+  for (const button of all('[data-filter]')) button.onclick = () => {
+    filter = button.dataset.filter;
+    all('[data-filter]').forEach(b=>b.setAttribute('aria-pressed',b===button));
+    update();
+  };
+  showActiveCount(counts.active);
+  draw();
+  if (Number.isFinite(audit.scrollY) && !location.hash) window.scrollTo(0,audit.scrollY);
+  restoringPosition=false;
+}
+
+// Only build markup from escaped text. Raw HTML and links remain literal.
+function markdown(text) {
+  const inline = s => esc(s).replace(/\x60([^\x60]+)\x60|\*\*(.+?)\*\*/g,
+    (_,code,strong)=>code?`<code>${code}</code>`:`<strong>${strong}</strong>`);
+  let out='', list='', fence='', code=[];
+  function endList() { if (list) out+=`</${list}>`; list=''; }
+  for (const line of text.split(/\r?\n/)) {
+    if (fence) {
+      if (line.trim().startsWith(fence)) {
+        out+='<pre><code>'+esc(code.join('\n'))+'</code></pre>'; fence=''; code=[];
+      } else code.push(line);
+      continue;
+    }
+    const item = line.match(/^\s*([-*+]|\d+[.)])\s+(.+)/);
+    const tag = item && (/\d/.test(item[1])?'ol':'ul');
+    if (list && list!==tag) endList();
+    const heading = line.match(/^(#{1,6})\s+(.+)/);
+    if (/^(\x60{3}|~~~)/.test(line)) fence=line.slice(0,3);
+    else if (item) {
+      if (!list) { list=tag; out+=`<${list}>`; }
+      out+=`<li>${inline(item[2])}</li>`;
+    } else if (heading) {
+      const level = Math.min(6,heading[1].length+1);
+      out+=`<h${level}>${inline(heading[2])}</h${level}>`;
+    } else if (line) out+=`<p>${inline(line)}</p>`;
+  }
+  endList();
+  return out+(fence?'<pre>'+esc(code.join('\n'))+'</pre>':'');
+}
+
+let detail, pr, files, selected, tab='files';
+let mode=audit.mode==='source'?'source':'rendered';
+let inline=['inline','sbs'].includes(audit.layout) ? audit.layout==='inline' : phone.matches;
+let previews, draft, anchors=[], current=-1, collapsed=new Set();
+let editing=null;
+const outdated=new Set();
+const editable = f => active(pr) && f.action!=='delete';
+const chosen = () => files.filter(f=>selected.has(f.path));
+const blocked = () => !selected.size || chosen().some(f=>f.conflict_status==='conflict');
+const selection = () => `已选 ${selected.size} / ${files.length} 个文件`;
+const openCount = path => detail.comments.filter(c=>c.status==='open' && c.file===path).length;
+
+function decision() {
+  if (pr.status==='closed') return `<div class="row box pad closed">Closed · ${date(pr.closed_at)} ${esc(pr.close_reason)}
+    ${btn('reopen','Reopen 重新打开','class="push"')}</div>`;
+  if (pr.status==='merged') {
+    const m = pr.merge_info;
+    const ids = Object.values(m.snapshot_ids).filter(Boolean).join(', ');
+    return `<div class="notice merged"><h2>Merged · ${date(m.merged_at)}</h2>
+      <p>已合并 · ${esc(m.merged_files.join(', '))}</p><p>已跳过 · ${esc(m.skipped_files.join(', ')||'无')}</p>
+      <p>${m.merge_strategy} · ${m.created_snapshot?'已创建快照':m.synced_latest?'已同步快照':'未更新快照'} ${esc(ids)}
+      ${detail.has_latex?(m.pdf_rebuilt?' · PDF 已重编':' · PDF 未重编'):''}</p>
+      ${detail.has_latex?'<a href="/pdf">查看 PDF</a>　<a href="/en">查看 LaTeX</a>':'<a href="/">查看 Markdown</a>'}</div>`;
+  }
+  return `<div class="row box pad decision">
+    ${btn('merge','Merge 合并进论文','class="primary"')}
+    ${btn('changes','Request Changes 退回修改','class="request"')}
+    ${btn('close','Close 关闭 PR')}<span class="push meta" id="selected">${selection()}</span></div>`;
+}
+
+function selectionQuery(paths) {
+  const query=new URLSearchParams();
+  paths.forEach(path=>query.append('selected_files',path));
+  return '?'+query;
+}
+async function loadDetail() {
+  const resumePDF=!detail && !fileHash.test(location.hash) && ['redline','preview'].includes(audit.tab);
+  // A partial build has its own cache key. Resume its selection only if the
+  // server still has that exact PDF for this revision and current sources.
+  const subset=resumePDF && audit.subset;
+  let cached;
+  if (Array.isArray(subset?.paths) && subset.paths.length && subset.paths.every(p=>typeof p==='string')) {
+    try {
+      const candidate=await request(selectionQuery(subset.paths));
+      if (candidate.pr.current_rev===subset.rev && candidate.cached_previews[audit.tab]) cached=candidate;
+    } catch { /* A newer revision may have removed one of the files. */ }
+  }
+  const next=cached || await request();
+  flushPosition();
+  selected=new Set(cached ? subset.paths : next.pr.merge_info?.merged_files ??
+    Object.values(next.files).filter(f=>f.conflict_status!=='conflict').map(f=>f.path));
+  tab=resumePDF && next.has_latex ? audit.tab : 'files';
+  outdated.clear();
+  renderDetail(next);
+}
+function renderDetail(next) {
+  restoringPosition=true;
+  detail=next; pr=next.pr; files=Object.values(next.files); previews=next.cached_previews;
+  const paths=new Set(Array.isArray(audit.collapsed) ? audit.collapsed : []);
+  collapsed=new Set(files.map(f=>f.path).filter(path=>paths.has(path)));
+  document.title=`#${pr.number} ${pr.title} · ${initialTitle}`;
+  app.innerHTML=`<a href="/prs">← All PRs</a>
+    <h1 class="heading"><span class="quiet">#${pr.number}</span> ${esc(pr.title)}</h1>
+    <div class="row">${status(pr)} ${byline(pr)} ${stats(detail)} · ${files.length} files ${indicator(detail.overall_status)}</div>
+    <details class="history" ${$('.history')?.open?'open':''}><summary>${chip('rev '+pr.current_rev)} 修订记录</summary>
+      <ol>${pr.revisions.map(r=>`<li>rev ${r.rev} · ${date(r.created_at)} · ${stats(r)} ${esc(r.note)}
+      <div class="quiet">${esc(r.files.join(', '))}</div></li>`).join('')}</ol></details>
+    <section class="box summary gap"><h3>Summary</h3><div>${markdown(pr.summary)||'<span class="quiet">暂无说明</span>'}</div></section>
+    <section class="gap" id="decision">${decision()}</section><div id="alert" role="alert"></div>
+    <nav class="tabs" aria-label="审阅方式"></nav><div id="review"></div>`;
+  showTab();
+  refreshActiveCount();
+}
+function showTab() {
+  restoringPosition=true;
+  remember({tab});
+  stopViewer();
+  drawer(false);
+  const tabs=[['files','Files Changed','文字与源码 Diff']];
+  if (detail.has_latex) tabs.push(['redline','Redline PDF','红线对比'],['preview','Preview PDF','合并后预览']);
+  $('.tabs').innerHTML=tabs.map(([key,title,sub])=>toggle(key,`${title}<small> · ${sub}</small>`,key===tab)).join('');
+  markPreviews();
+  $('#drawer').hidden=tab!=='files';
+  if (tab!=='files') return pdfTab();
+  $('#review').innerHTML=`<div class="layout"><aside class="box tree">
+    <div class="row"><strong>Files · ${files.length}</strong><span id="file-count" class="meta push"></span></div>
+    ${files.map((f,i)=>`<div class="row">${checkbox(i)}
+      <button data-do="jump" data-index="${i}" class="file-link">
+        <span class="dot ${conflicts[f.conflict_status][1]}" title="${conflicts[f.conflict_status][0]}"></span>
+        <span class="path">${esc(f.path)}</span>${chip(f.action[0].toUpperCase())}${stats(f)}</button></div>`).join('')}
+    </aside><div class="files"><div class="row tools"></div><div id="cards"></div></div></div>`;
+  drawFiles();
+}
+function markPreviews() {
+  for (const button of all('.tabs button')) {
+    const key=button.dataset.do, stale=outdated.has(key) && !previews[key];
+    button.classList.toggle('outdated',stale);
+    button.title=stale?'修订已更新，请重新生成 PDF':'';
+  }
+}
+function drawer(show) {
+  document.body.classList.toggle('drawer-open',show);
+  $('#shade').hidden=!show;
+  $('#drawer').setAttribute('aria-expanded',show);
+}
+$('#drawer').onclick=()=>drawer(true);
+$('#shade').onclick=()=>drawer(false);
+phone.onchange=()=>drawer(false);
+function checkbox(i) {
+  return `<input type="checkbox" data-select="${i}" aria-label="选择 ${esc(files[i].path)}" ${active(pr)?'':'disabled'}>`;
+}
+function syncChecks() {
+  all('[data-select]').forEach(el=>el.checked=selected.has(files[el.dataset.select].path));
+  if ($('#selected')) $('#selected').textContent=selection();
+  $('#file-count').textContent=active(pr)?selection():'只读';
+}
+app.onchange=e=>{
+  const index=e.target.dataset.select;
+  if (index===undefined) return;
+  if (editing?.busy) return syncChecks();
+  const name=files[index].path;
+  if (e.target.checked) selected.add(name); else selected.delete(name);
+  syncChecks();
+  previews={};
+  markPreviews();
+  const selectionKey=[...selected].sort().join('\n');
+  if (detail.has_latex && !blocked()) {
+    request(selectionQuery(selected)).then(d=>{
+      if (selectionKey===[...selected].sort().join('\n') && d.pr.current_rev===pr.current_rev) {
+        Object.assign(previews,d.cached_previews);
+        markPreviews();
+        if (tab!=='files' && previews[tab] && !$('#sheets canvas') && !building) pdfTab();
+      }
+    }).catch(err=>toast(err.message));
+  }
+};
+
+function anchor(data, changed, content) {
+  const key=anchors.push(data)-1;
+  return `<div class="anchor ${changed?'change':''}" data-anchor="${key}"
+    data-line="${data.line||data.start_line}" data-side="${data.side}">${content}
+    <div class="threads"></div></div>`;
+}
+function rendered(f) {
+  return f.rendered_blocks.map((b,index)=>anchor({file:f.path,side:b.new_raw?'right':'left',
+    start_line:b.start_line,end_line:b.end_line,quote:b.new_raw||b.old_raw},b.status!=='equal',
+    `<div class="block"><div class="row line-label">L${b.start_line}–${b.end_line} · ${esc(b.kind)}
+      ${btn('comment','批注','class="flat push"')}
+      ${editable(f) && b.status!=='delete'?btn('edit-block','编辑',`class="flat edit-trigger" data-index="${index}"`):''}</div>
+      ${inline?`<div class="prose">${b.inline_html}</div>`:
+      `<div class="split"><div class="prose">${b.old_html}</div><div class="prose">${b.new_html}</div></div>`}</div>`)).join('');
+}
+function source(f) {
+  return f.unified_hunks.map(h=>`<div class="hunk">${esc(h.header)}</div>`+h.lines.map(l=>anchor(
+    {file:f.path, side:l.new_line?'right':'left',line:l.new_line||l.old_line, quote:l.text},l.type!=='ctx',
+    `<div class="line ${l.type}"><span class="quiet">${l.old_line??''}</span><span class="quiet">${l.new_line??''}</span>
+    ${btn('comment','+','aria-label="添加行批注"')}<span>${l.type==='add'?'+':l.type==='del'?'−':''}</span><code>${l.html}</code></div>`
+    )).join('')).join('')||'<p class="pad quiet">无行差异</p>';
+}
+function fileCard(f,i) {
+  const info=f.conflict_status==='conflict'?
+    `<div class="notice bad"><details><summary>修改重叠，无法合并此文件 · 展开冲突标记</summary><pre>${esc(f.conflict_text)}</pre></details>
+      ${editable(f)?btn('resolve-conflict','解决冲突并编辑','class="resolve-edit gap"'):''}</div>`:
+    f.conflict_status==='auto_mergeable'?'<div class="notice info">当前稿另有不重叠的修改，三方合并会保留双方改动。</div>':'';
+  const useBlocks=mode==='rendered' && f.rendered_blocks.length;
+  return `<section class="box card" id="file-${i}"><div class="row card-head">
+    ${checkbox(i)} ${btn('fold',esc(f.path),`data-index="${i}"`)}
+    ${chip(f.action[0].toUpperCase()+' · '+f.kind)} ${indicator(f.conflict_status)} ${stats(f)}
+    <span class="meta comments-count"></span>
+    ${editable(f)?btn('edit-file','编辑整文件','class="file-edit"'):''}</div>
+    <div class="card-body">${info}${useBlocks?rendered(f):source(f)}
+    <div class="other-threads"></div></div></section>`;
+}
+function fold(i,close) {
+  if (close) collapsed.add(files[i].path); else collapsed.delete(files[i].path);
+  const card=$('#file-'+i);
+  card.querySelector('.card-body').hidden=close;
+  const b=card.querySelector('[data-do=fold]');
+  b.setAttribute('aria-expanded',!close);
+  b.textContent=(close?'▸ ':'▾ ')+files[i].path;
+}
+function saveFolds() {
+  remember({collapsed:[...collapsed]});
+  flushPosition();
+}
+function filePosition() {
+  const port=$('.files'), line=readingLine();
+  const pos={scrollY,scrollTop:port.scrollTop};
+  if (!scrollY && !port.scrollTop) return pos;
+  const card=all('#cards > .card').find(el=>el.getBoundingClientRect().bottom>line);
+  if (!card || card.getBoundingClientRect().top>=innerHeight) return pos;
+  pos.path=files[Number(card.id.slice(5))].path;
+  pos.fileOffset=card.getBoundingClientRect().top-line;
+  // data-anchor is a global comment index and changes when other files change.
+  const block=pos.fileOffset<=0 && [...card.querySelectorAll('.anchor')].find(el=>
+    el.getBoundingClientRect().bottom>line);
+  if (block) Object.assign(pos,{line:block.dataset.line,side:block.dataset.side,
+    offset:block.getBoundingClientRect().top-line});
+  return pos;
+}
+function restoreFiles() {
+  const port=$('.files'), mount=$('#cards').firstChild, pos=audit.files;
+  const explicit=fileHash.test(location.hash) && document.getElementById(location.hash.slice(1));
+  const index=files.findIndex(f=>f.path===pos?.path);
+  const card=index>=0 && $('#file-'+index);
+  const block=card && pos.line && !collapsed.has(pos.path) && [...card.querySelectorAll('.anchor')].find(el=>
+    el.dataset.line===pos.line && el.dataset.side===pos.side);
+  const anchor=explicit || block || card;
+  const offset=explicit ? 0 : block ? pos.offset : pos?.fileOffset;
+  function align() {
+    window.scrollTo(0,Number.isFinite(pos?.scrollY) ? pos.scrollY : 0);
+    port.scrollTop=Number.isFinite(pos?.scrollTop) ? pos.scrollTop : 0;
+    if (!anchor || !Number.isFinite(offset)) return;
+    const delta=anchor.getBoundingClientRect().top-readingLine()-offset;
+    if (port.scrollHeight>port.clientHeight && getComputedStyle(port).overflowY!=='visible') port.scrollTop+=delta;
+    else window.scrollBy(0,delta);
+  }
+  // KaTeX has inserted the math. Force layout to start font loads, then
+  // compensate for their final metrics unless the reader has already moved.
+  align();
+  const y=scrollY, top=port.scrollTop;
+  document.fonts.ready.then(()=>{
+    if (!mount.isConnected) return;
+    if (scrollY===y && port.scrollTop===top) align();
+    restoringPosition=false;
+    flushPosition();
+  });
+}
+function drawFiles() {
+  restoringPosition=true;
+  anchors=[]; current=-1;
+  $('.tools').innerHTML=toggle('rendered','渲染逐词 Diff',mode==='rendered')+
+    toggle('source','源码行号 Diff',mode==='source')+
+    (mode==='rendered'?toggle('inline','Inline',inline)+toggle('split','Side by Side',!inline):'')+
+    btn('prev','[ 上一处','class="push"')+btn('next','下一处 ]')+btn('expand','全部展开')+btn('collapse','全部折叠');
+  $('#cards').innerHTML=files.map(fileCard).join('')+'<div id="unmatched"></div>';
+  files.forEach((f,i)=>fold(i,collapsed.has(f.path)));
+  for (const root of all('.prose')) renderMathInElement(root,{
+    delimiters:[{left:'$$',right:'$$',display:true},{left:'$',right:'$',display:false},
+      {left:'\\(',right:'\\)',display:false},{left:'\\[',right:'\\]',display:true}],
+    throwOnError:false,strict:false,trust:false
+  });
+  drawComments();
+  syncChecks();
+  restoreFiles();
+}
+function move(delta) {
+  const nodes=all('.change');
+  if (!nodes.length) return;
+  $('.current')?.classList.remove('current');
+  current=(current<0?(delta>0?0:nodes.length-1):current+delta+nodes.length)%nodes.length;
+  const node=nodes[current];
+  fold(Number(node.closest('.card').id.slice(5)),false);
+  node.classList.add('current');
+  node.scrollIntoView({block:'center'});
+  saveFolds();
+}
+document.addEventListener('keydown',e=>{
+  if (e.key==='Escape') drawer(false);
+  if (editing||tab!=='files'||panel.open||e.target.matches('textarea,input,select')||e.metaKey||e.ctrlKey) return;
+  if (e.key==='['||e.key===']') move(e.key==='['?-1:1);
+});
+
+// A three-way view can include live-only paragraphs. Only trust offsets
+// in an identical head, otherwise require a unique literal match on both sides.
+function candidateBlock(f, ref, src) {
+  const exact=f.pr_sha256===src.etag && f.conflict_status!=='auto_mergeable';
+  if (!exact && f.rendered_blocks.filter(b=>b.new_raw===ref.new_raw).length!==1) return;
+  const chars=Array.from(src.content); // server offsets count Unicode characters
+  const matches=src.blocks.filter(b=>b.kind===ref.kind &&
+    (!exact || (b.start===ref.start && b.end===ref.end)) &&
+    chars.slice(b.start,b.end).join('')===ref.new_raw);
+  if (matches.length===1) return matches[0];
+}
+function readCandidate(file) {
+  return request('/source?'+new URLSearchParams({file}));
+}
+async function openCandidate(button, action, index) {
+  const card=button.closest('.card'), i=Number(card.id.slice(5)), f=files[i];
+  if (!editable(f)) return;
+  if (collapsed.has(f.path)) { fold(i,false); saveFolds(); }
+  const state=editing={button,card,position:filePosition()};
+  try {
+    const src=await readCandidate(f.path);
+    if (!src.editable) throw new Error('此文件已只读，请刷新 PR。');
+    const resolve=action==='resolve-conflict';
+    if (resolve && !src.conflict_text) throw new Error('冲突状态已变化，请刷新 PR。');
+    const ref=action==='edit-block' && f.rendered_blocks[index];
+    const block=ref && candidateBlock(f,ref,src);
+    const hint=ref && !block?'无法唯一定位该段落，已打开最新候选文件。':
+      src.rev!==pr.current_rev?'已载入较新的 PR 修订，请核对后再保存。':'';
+    mountCandidate(state,src,resolve,block,hint);
+  } catch(err) {
+    editing=null;
+    throw err;
+  }
+}
+function mountCandidate(state,src,resolve,block,hint,previous) {
+  const {card,button}=state;
+  const box=document.createElement('div');
+  box.className='edit-panel'+(block?'':' full');
+  box.append($('#edit-template').content.cloneNode(true));
+  const get=selector=>box.querySelector(selector);
+  const input=state.input=get('textarea'), error=get('.edit-error'), compare=get('details');
+  const save=get('#edit-save'), build=get('#edit-build'), cancel=get('#edit-cancel'), reload=get('#edit-merge');
+  const mode=resolve?'resolve_conflict':block?'block':'file';
+  const raw=resolve?src.conflict_text:block?Array.from(src.content).slice(block.start,block.end).join(''):src.content;
+  const newline=(raw.match(/\r\n?|\n/) || src.content.match(/\r\n?|\n/))?.[0] || '\n';
+  input.value=raw;
+  const initial=input.value;
+  get('#edit-title').textContent=resolve?'解决冲突并编辑':block?'编辑段落':'编辑整文件';
+  get('.edit-file').textContent=src.file+(block?' · L'+block.start_line+'–'+block.end_line:'')+' · rev '+src.rev;
+  get('.edit-hint').textContent=hint+(resolve?'请合并双方改动并删除所有冲突标记。':'')+
+    '保存只更新此 PR，合并前不会修改原稿。'+
+    (detail.has_latex && !selected.has(src.file)?'刷新红线 PDF 时会勾选此文件。':'');
+  cancel.textContent='取消 (Esc)';
+  save.textContent=(block?'保存':'保存为新修订')+' (⌘↵)';
+  save.classList.add('primary');
+  build.hidden=!detail.has_latex;
+  build.textContent='保存并刷新红线 PDF (⇧⌘↵)';
+  const note=document.createElement('input');
+  note.className='edit-note';
+  note.placeholder='修订说明（可选）';
+  note.setAttribute('aria-label','修订说明');
+  note.maxLength=240;
+  note.value=state.note || '';
+  get('.edit-foot').before(note);
+  if (block) button.closest('.block').after(box);
+  else card.querySelector('.card-body').prepend(box);
+  function inspect(label,text) {
+    get('summary').textContent=label;
+    get('pre').textContent=text;
+    compare.hidden=false;
+    compare.open=true;
+  }
+  if (previous!=null) inspect('之前的草稿 · 请对照上方最新文件手动合并',previous);
+  const dirty=()=>state.dirty=previous!=null || input.value!==initial || !!note.value;
+  note.oninput=dirty;
+  const observer=numberEditorLines(box,input,block?.start_line || 1,dirty);
+  const rect=box.getBoundingClientRect();
+  if (rect.bottom>innerHeight-12 || rect.top<readingLine()) box.scrollIntoView({block:'nearest'});
+  input.focus({preventScroll:true});
+  input.setSelectionRange(0,0);
+  function remove() {
+    observer.disconnect();
+    box.remove();
+  }
+  cancel.onclick=()=>{
+    if (state.busy) return;
+    remove();
+    editing=null;
+    button.focus({preventScroll:true});
+    window.scrollTo(0,state.position.scrollY);
+  };
+  function busy(flag) {
+    state.busy=input.readOnly=note.readOnly=save.disabled=build.disabled=cancel.disabled=reload.disabled=flag;
+    card.querySelectorAll('[data-select]').forEach(el=>el.disabled=flag);
+  }
+  function warn(text) {
+    error.textContent=text;
+    error.hidden=false;
+    error.scrollIntoView({block:'nearest'});
+  }
+  reload.onclick=async()=>{
+    busy(true);
+    try {
+      const latest=await readCandidate(src.file);
+      const conflict=resolve && !!latest.conflict_text;
+      if (!latest.editable) {
+        inspect('当前候选文件（只读）',latest.content);
+        return warn('此 PR 或文件已只读，草稿已保留。');
+      }
+      state.note=note.value;
+      state.dirty=true;
+      remove();
+      mountCandidate(state,latest,conflict,null,'已载入最新修订，草稿保留在下方。',input.value);
+    } catch(err) { warn(err.message+' · 草稿已保留'); }
+    finally { busy(false); }
+  };
+  async function submit(rebuild) {
+    if (state.busy || !reload.hidden) return;
+    busy(true);
+    error.hidden=true;
+    const action=rebuild?build:save, label=action.textContent;
+    action.textContent=rebuild?'保存并编译中…':'保存中…';
+    const data={file:src.file,expected_rev:src.rev,expected_etag:src.etag,mode,note:note.value,
+      content:input.value===initial?raw:input.value.replace(/\n/g,newline)};
+    if (block) Object.assign(data,{start:block.start,end:block.end});
+    if (resolve) data.expected_live_sha256=src.live_sha256;
+    if (rebuild) {
+      data.rebuild_preview='redline';
+      data.selected_files=[...new Set([...selected,src.file])];
+    }
+    try {
+      const result=await request('/edit',data);
+      remove();
+      editing=null;
+      refreshCandidate(result,state.position,src.file,resolve);
+    } catch(err) {
+      if (err.code===409 || err.code===412) {
+        save.hidden=build.hidden=true;
+        reload.hidden=false;
+        reload.textContent='载入最新文件并对照草稿';
+        warn('修订或原稿已变化，草稿已保留。'+err.message);
+      } else warn(err.message);
+    } finally {
+      busy(false);
+      action.textContent=label;
+    }
+  }
+  save.onclick=()=>submit(false);
+  build.onclick=()=>submit(true);
+  box.onkeydown=e=>{
+    if (e.isComposing) return;
+    if (e.key==='Escape') { e.preventDefault(); cancel.click(); }
+    if ((e.metaKey||e.ctrlKey) && e.key==='Enter') {
+      e.preventDefault();
+      submit(detail.has_latex && e.shiftKey);
+    }
+  };
+}
+window.addEventListener('beforeunload',e=>{
+  if (editing?.dirty || editing?.busy) { e.preventDefault(); e.returnValue=''; }
+});
+function refreshCandidate(result,position,path,resolved) {
+  const next=result.detail, pdf=result.preview;
+  const fresh=pdf?.ok && pdf.rev===next.pr.current_rev && active(next.pr);
+  for (const key of Object.keys(previews)) outdated.add(key);
+  if ((resolved || fresh) && next.files[path]?.conflict_status!=='conflict') selected.add(path);
+  selected=new Set(Object.keys(next.files).filter(n=>selected.has(n)));
+  if (fileHash.test(location.hash) || pageHash.test(location.hash))
+    history.replaceState(history.state,'',location.pathname+location.search);
+  remember({files:position,subset:null});
+  if (fresh) {
+    outdated.delete(pdf.mode);
+    next.cached_previews={[pdf.mode]:pdf};
+    tab=pdf.mode;
+  }
+  renderDetail(next);
+  const message='已保存 rev '+result.pr.current_rev+(result.removed_file?' · 已撤回该文件的改动':'');
+  if (pdf && !fresh) {
+    $('#alert').innerHTML='<div class="notice warn gap">'+esc(message)+' · PDF 未刷新。'+
+      esc(pdf.error)+logView(pdf)+'</div>';
+    toast(message+' · PDF 未刷新，请查看页首提示');
+  } else toast(message);
+}
+
+function threadTarget(c) {
+  const line=c.line||c.start_line;
+  const key=anchors.findIndex(a=>a.file===c.file && a.side===c.side &&
+    (a.line?a.line===line:a.start_line<=line && line<=a.end_line));
+  if (key!==-1) return $('[data-anchor="'+key+'"] .threads');
+  const index=files.findIndex(f=>f.path===c.file);
+  return index<0?$('#unmatched'):$('#file-'+index+' .other-threads');
+}
+function drawComments() {
+  all('.threads,.other-threads,#unmatched').forEach(el=>el.replaceChildren());
+  all('.comments-count').forEach((el,i)=>el.textContent=openCount(files[i].path)+' 未解决');
+  detail.comments.forEach((c,i)=>{
+    const open=c.status==='open';
+    threadTarget(c).insertAdjacentHTML('beforeend',`<article class="thread ${open?'':'resolved'}" data-note="${i}">
+      <div class="meta">${esc(c.author)} · ${date(c.updated_at)} · ${esc(c.file)} L${c.line||c.start_line||'–'} · ${open?'未解决':'已解决'}</div>
+      ${c.quote?`<blockquote>${esc(c.quote)}</blockquote>`:''}<p>${esc(c.body)}</p>
+      <div class="row">${btn('edit','编辑 Edit')+btn('resolve',open?'解决 Resolve':'重新打开 Reopen')+btn('delete','删除 Delete','class="flat bad"')}</div></article>`);
+  });
+  if (!draft) return;
+  const target=threadTarget(draft.anchor);
+  target.insertAdjacentHTML('beforeend',`<div class="composer">
+    <strong>${esc(draft.anchor.file)} · L${draft.anchor.line||draft.anchor.start_line||'–'}</strong>
+    <textarea id="body" rows="3" placeholder="添加审阅意见…"></textarea>
+    <div role="alert" class="bad">${esc(draft.error)}</div>
+    <div class="row">${btn('save','保存批注','class="primary"')}${btn('cancel','取消')}</div></div>`);
+  $('#body').value=draft.text;
+  $('#body').oninput=e=>draft.text=e.target.value;
+}
+function compose(anchor,existing) {
+  if (draft?.text && !confirm('放弃当前批注草稿？')) return;
+  draft={anchor,text:existing?.body||'',edit:existing?.id};
+  drawComments();
+  $('#body').focus();
+}
+let saving=false;
+async function saveNotes(action,c) {
+  if (saving) return;
+  const list=[...detail.comments];
+  if (action==='save') {
+    if (!draft.text.trim()) return $('#body').focus();
+    const index=list.findIndex(n=>n.id===draft.edit);
+    if (index<0) list.push({...draft.anchor,id:undefined,body:draft.text});
+    else list[index]={...list[index],body:draft.text};
+  } else if (action==='delete') {
+    if (!confirm('删除这条批注？')) return;
+    list.splice(list.indexOf(c),1);
+  } else list[list.indexOf(c)]={...c,status:c.status==='open'?'resolved':'open'};
+  saving=true;
+  try {
+    const saved=await request('/comments',{comments:list},{'If-Match':detail.comments_etag});
+    detail.comments=saved.comments; detail.comments_etag=saved.etag;
+    if (action==='save') draft=null;
+  } catch (err) {
+    if (err.code!==412) throw err;
+    detail.comments=err.result.comments; detail.comments_etag=err.result.etag;
+    const msg='其他窗口已更新批注，已载入最新内容。草稿已保留，请核对后再保存。';
+    if (draft) draft.error=msg;
+    toast(msg);
+  } finally {
+    saving=false;
+  }
+  if (tab==='files') drawComments();
+}
+
+function modal(title,body) {
+  panel.innerHTML=`<div class="row"><h2 id="panel-title">${title}</h2>${btn('dismiss','✕','class="push flat" aria-label="关闭"')}</div>
+    <div class="gap">${body}</div><div id="panel-error" class="bad gap" role="alert"></div>`;
+  if (!panel.open) panel.showModal();
+}
+function mergeDialog() {
+  const strategy=blocked()?chip(selected.size?'存在冲突，无法合并':'请先选择文件','bad'):
+    chip(chosen().some(f=>f.conflict_status==='auto_mergeable')?'3-Way Safe Merge':'Fast-Forward','good');
+  modal('Merge 合并进论文',`<div class="row">${selection()} ${strategy}</div>
+    <p class="meta gap">${esc(chosen().map(f=>f.path).join(', '))}</p>
+    ${selected.size<files.length?'<p class="warn">合并会结束此 PR，未选文件将跳过。</p>':''}
+    <label class="gap"><input name="version" type="radio" checked> 合并并同步最新快照（推荐，不产生多余版本号）</label>
+    <div class="meta">${detail.latest_snapshot?esc(detail.latest_snapshot):'暂无快照，默认只更新当前稿'}</div>
+    <label><input id="new-version" name="version" type="radio"> 合并并创建新版本快照</label>
+    <input type="text" id="label" placeholder="快照说明（可选）" hidden>
+    ${detail.has_latex?`<label><input type="checkbox" id="rebuild" checked> 合并后自动重编 ${esc(app.dataset.pdf)}（编译失败自动回滚）</label>`:''}
+    <div class="row gap">${btn('confirm','确认合并','class="primary" '+(blocked()?'disabled':''))}${btn('dismiss','取消')}</div>`);
+  all('[name=version]').forEach(el=>el.onchange=()=>$('#label').hidden=!$('#new-version').checked);
+}
+function logView(r) {
+  return r.log?`<details class="gap"><summary>LaTeX 编译日志</summary><pre>${esc(r.log)}</pre></details>`:'';
+}
+function alertReview(markup,tone='bad') {
+  $('#alert').innerHTML=`<div class="notice gap ${tone}">${markup}</div>`;
+  $('#alert').scrollIntoView({block:'center'});
+}
+async function decide(action) {
+  let endpoint=action, payload={};
+  if (action==='confirm') {
+    const create=$('#new-version').checked;
+    endpoint='merge';
+    payload={selected_files:[...selected],expected_rev:pr.current_rev,create_snapshot:create,
+      snapshot_label:$('#label').value,sync_latest:!create,rebuild_pdf:!!$('#rebuild')?.checked};
+  } else if (action==='send') {
+    endpoint='request-changes'; payload.note=$('#note').value;
+  }
+  try {
+    await request('/'+endpoint,payload);
+  } catch (err) {
+    if (err.code===409) {
+      panel.close();
+      await loadDetail();
+      const paths=files.filter(f=>f.conflict_status==='conflict').map(f=>f.path);
+      all('.card:has(.notice.bad)').forEach(el=>el.style.borderColor='var(--red)');
+      alertReview('合并状态已变化，请重新审阅。 '+esc(err.message)+' '+esc(paths.join(', ')));
+      return;
+    }
+    if (err.code===422 && err.result.rolled_back) {
+      panel.close();
+      alertReview('<strong>合并失败，已自动回滚。原稿与 PDF 保持不变。</strong><p>'+esc(err.message)+'</p>'+logView(err.result));
+      return;
+    }
+    throw err;
+  }
+  await loadDetail();
+  if (action==='send') {
+    const result=await request('/feedback',{...payload,base_url:location.origin});
+    modal('Changes Requested',`<p>将以下 Markdown 发给提交者</p><textarea id="feedback" rows="12" readonly></textarea>
+      ${btn('copy','复制 Copy','class="primary"')}`);
+    $('#feedback').value=result.markdown;
+  } else {
+    panel.close();
+    $('#decision').scrollIntoView({block:'center'});
+  }
+}
+
+let viewer=null, building=false;
+function stopViewer() {
+  viewer?.destroy(); viewer=null;
+}
+async function showPDF(url) {
+  const port=$('#sheets'), counter=$('#page'), kind=tab;
+  const lib=await import('/assets/pdfjs/pdf.min.mjs');
+  if (!port.isConnected || previews[kind]?.pdf_url!==url) return;
+  lib.GlobalWorkerOptions.workerSrc='/assets/pdfjs/pdf.worker.min.mjs';
+  const task=lib.getDocument({url,cMapUrl:'/assets/pdfjs/cmaps/',cMapPacked:true,
+    standardFontDataUrl:'/assets/pdfjs/standard_fonts/',isEvalSupported:false});
+  const clamp=value=>Math.min(4,Math.max(1,value));
+  let preset=audit[kind]?.zoom;
+  let zoom=preset==='col' ? 1.85 : Number.isFinite(preset) ? clamp(preset) : 1;
+  if (preset!=='col') preset=zoom===1 ? 'fit' : zoom;
+  let observer, resize, stopped=false, sheets=[], width=0, generation=0;
+  function clear(sheet) {
+    sheet.job?.cancel(); sheet.job=null;
+    sheet.node.replaceChildren();
+  }
+  viewer={
+    destroy(){
+      stopped=true; observer?.disconnect(); resize?.disconnect();
+      window.removeEventListener('scroll',position);
+      window.removeEventListener('hashchange',followLink);
+      sheets.forEach(clear);
+      task.destroy().catch(()=>{});
+    },
+    save() {
+      if (sheets.length && port.isConnected) remember({[kind]:snapshot()});
+    },
+    zoom(action) {
+      const pos=sheets.length ? snapshot() : audit[kind];
+      zoom=action==='fit' ? 1 : action==='column' ? 1.85 : clamp(zoom+(action==='plus' ? .15 : -.15));
+      preset=action==='column' ? 'col' : zoom===1 ? 'fit' : zoom;
+      remember({[kind]:{...pos,zoom:preset}});
+      if (sheets.length) layout(pos);
+    }
+  };
+  const atLine=line=>sheets.find(s=>s.node.getBoundingClientRect().bottom>line)||sheets.at(-1);
+  function position() {
+    if (!sheets.length) return;
+    const page=atLine(readingLine());
+    const text=`P${page.page.pageNumber} / ${sheets.length} · ${Math.round(zoom*100)}%`;
+    if (counter.textContent!==text) counter.textContent=text;
+  }
+  function snapshot() {
+    const line=readingLine(), sheet=atLine(line), rect=sheet.node.getBoundingClientRect();
+    const range=port.scrollWidth-port.clientWidth;
+    // A gap above a sheet (including the PR summary) isn't part of its scale.
+    return {page:sheet.page.pageNumber,ratio:Math.max(0,(line-rect.top)/rect.height),
+      gap:Math.max(0,rect.top-line),leftRatio:range>0?port.scrollLeft/range:0,zoom:preset};
+  }
+  function followLink() {
+    const match=pageHash.exec(location.hash);
+    if (match && sheets.length) restore({page:Number(match[1])});
+  }
+  function restore(pos) {
+    restoringPosition=true;
+    const turn=++generation;
+    const index=Number.isInteger(pos?.page)?Math.max(0,Math.min(sheets.length-1,pos.page-1)):0;
+    const fraction=n=>Number.isFinite(n)?Math.min(1,Math.max(0,n)):0;
+    function align() {
+      const rect=sheets[index].node.getBoundingClientRect();
+      const gap=Number.isFinite(pos?.gap)?pos.gap:0;
+      const top=scrollY+rect.top-readingLine()+fraction(pos?.ratio)*rect.height-gap;
+      window.scrollTo(0,pos?.page==null ? 0 : top);
+      port.scrollLeft=fraction(pos?.leftRatio)*(port.scrollWidth-port.clientWidth);
+    }
+    // Position the placeholders before the observer can paint page one.
+    align();
+    position();
+    const y=scrollY, left=port.scrollLeft;
+    const visible=sheets.filter(s=>{
+      const rect=s.node.getBoundingClientRect();
+      return rect.bottom>0 && rect.top<innerHeight;
+    });
+    Promise.all(visible.map(draw)).then(()=>{
+      if (stopped || generation!==turn) return;
+      if (scrollY===y && port.scrollLeft===left) align();
+      restoringPosition=false;
+      flushPosition();
+    });
+  }
+  function draw(sheet) {
+    if (sheet.node.firstChild) return sheet.ready;
+    const canvas=document.createElement('canvas');
+    const scale=Math.min(devicePixelRatio||1,Math.sqrt(16000000/(sheet.view.width*sheet.view.height)));
+    canvas.width=Math.ceil(sheet.view.width*scale); canvas.height=Math.ceil(sheet.view.height*scale);
+    sheet.node.append(canvas);
+    sheet.job=sheet.page.render({canvasContext:canvas.getContext('2d'),viewport:sheet.view,transform:[scale,0,0,scale,0,0]});
+    sheet.ready=sheet.job.promise.then(()=>canvas.dataset.rendered='true').catch(err=>{
+      if (!stopped && canvas.isConnected && err.name!=='RenderingCancelledException') sheet.node.textContent=err.message;
+    });
+    return sheet.ready;
+  }
+  function layout(pos) {
+    width=port.clientWidth;
+    observer?.disconnect();
+    observer=new IntersectionObserver((entries,source)=>{
+      if (stopped || observer!==source) return;
+      for (const entry of entries) {
+        const sheet=sheets[entry.target.dataset.index];
+        if (entry.isIntersecting) draw(sheet); else clear(sheet);
+      }
+    },{rootMargin:'600px 0px'});
+    sheets.forEach(s=>{
+      clear(s);
+      s.view=s.page.getViewport({scale:(width-12)*zoom/s.page.getViewport({scale:1}).width});
+      s.node.style.width=s.view.width+'px'; s.node.style.height=s.view.height+'px';
+      observer.observe(s.node);
+    });
+    const last=sheets.at(-1);
+    last.node.style.marginBottom=Math.max(12,innerHeight-readingLine()-last.view.height)+'px';
+    restore(pos);
+  }
+  try {
+    const doc=await task.promise;
+    const pages=await Promise.all(Array.from({length:doc.numPages},(_,i)=>doc.getPage(i+1)));
+    if (stopped) return;
+    port.replaceChildren();
+    sheets=pages.map((page,i)=>{
+      const node=document.createElement('div');
+      node.className='sheet'; node.dataset.index=i; port.append(node);
+      return {node,page};
+    });
+    const link=pageHash.exec(location.hash);
+    layout(link ? {page:Number(link[1])} : audit[kind]);
+    resize=new ResizeObserver(()=>{ if (!stopped && width!==port.clientWidth) layout(snapshot()); });
+    resize.observe(port);
+    window.addEventListener('scroll',position,{passive:true});
+    window.addEventListener('hashchange',followLink);
+  } catch(err) { if (!stopped) port.textContent=err.message; }
+}
+function pdfTab() {
+  flushPosition();
+  restoringPosition=true;
+  stopViewer();
+  const red=tab==='redline', r=previews[tab];
+  const notice=red?'基于当前 live 稿与所选 PR 文件在独立沙盒中运行 latexdiff，不修改原稿':
+    '在独立沙盒中编译合并后的候选稿，不修改原稿';
+  const disabled=blocked()||building||!active(pr);
+  const label=building?'编译中…':r?'重新构建':red?'生成红线 PDF':'生成预览 PDF';
+  $('#review').innerHTML=`<div class="notice info">${notice} · ${selection()}</div>
+    <div class="row gap">${btn('build',label,'class="primary" '+(disabled?'disabled':''))}
+      ${blocked()?'请返回 Files Changed 检查所选文件':!active(pr)?'仅待审 PR 可构建，历史差异请查看 Files Changed':''}
+      <div id="telemetry" class="row"></div></div><div id="build-result" role="status"></div>`;
+  if (!r) return;
+  remember({subset:selected.size<files.length ? {rev:pr.current_rev,paths:[...selected]} : null});
+  const base=r.base_pages??'?', pages=r.pages??'?', delta=r.page_delta;
+  const over=r.page_limit && r.pages>r.page_limit;
+  $('#telemetry').innerHTML=(red?chip(`原稿 ${base} 页 · 红线 ${pages} 页`,'info'):
+    chip(`${base}p → ${pages}p (Δ${delta>0?'+':''}${delta??'?'})${over?' · 上限 '+r.page_limit+'p':''}`,over?'bad':'good')+
+    chip(`Overfull hbox · ${r.overfull_count}`,r.overfull_count?'warn':'good')+
+    chip(`Undefined refs/cites · ${r.undefined_refs}/${r.undefined_cites}`,r.undefined_refs||r.undefined_cites?'bad':'good'))+
+    (r.cached?chip('Cached'):'');
+  $('#build-result').innerHTML=logView(r)+`<div class="row tools">
+    ${btn('fit','适应宽度')+btn('column','栏宽 185%')+btn('minus','−')+btn('plus','+')}
+    <span id="page" class="meta"></span><a class="push" target="_blank" rel="noopener" href="${esc(r.pdf_url)}">PDF ↗</a></div>
+    <div class="pdf-port" id="sheets">加载 PDF…</div>`;
+  showPDF(r.pdf_url).catch(err=>toast(err.message));
+}
+async function build() {
+  const mode=tab, names=[...selected].sort(), rev=pr.current_rev;
+  building=true;
+  const button=$('[data-do=build]');
+  button.disabled=true; button.textContent='编译中…';
+  let failure;
+  try {
+    const result=await request('/preview',{mode,force:!!previews[mode],selected_files:names});
+    if (result.rev===rev && pr.current_rev===rev && JSON.stringify(names)===JSON.stringify([...selected].sort())) {
+      previews[mode]=result;
+      outdated.delete(mode);
+      markPreviews();
+    } else toast('所选文件或版本已发生变化，请重试');
+  } catch(err) { failure=err; }
+  finally { building=false; }
+  if (tab==='files') return;
+  pdfTab();
+  if (failure && tab===mode) $('#build-result').innerHTML=`<div class="notice bad gap">${esc(failure.message)}${logView(failure.result||{})}</div>`;
+}
+
+document.addEventListener('click',async e=>{
+  const b=e.target.closest('[data-do]');
+  if (!b || b.disabled) return;
+  const action=b.dataset.do, index=Number(b.dataset.index);
+  const comment=detail?.comments[b.closest('[data-note]')?.dataset.note];
+  if (editing) {
+    drawer(false);
+    editing.input?.focus();
+    toast('请先保存或取消当前编辑');
+    return;
+  }
+  try {
+    switch (action) {
+      case 'edit-block': case 'edit-file': case 'resolve-conflict':
+        await openCandidate(b,action,index); break;
+      case 'files': case 'redline': case 'preview':
+        if (tab===action) break;
+        flushPosition();
+        if (fileHash.test(location.hash) || (tab!=='files' && pageHash.test(location.hash)))
+          history.replaceState(history.state,'',location.pathname+location.search);
+        tab=action; showTab(); break;
+      case 'rendered': case 'source': case 'inline': case 'split':
+        flushPosition();
+        if (action==='source'||action==='rendered') mode=action;
+        else inline=action==='inline';
+        remember({mode,layout:inline?'inline':'sbs'});
+        drawFiles(); break;
+      case 'jump': {
+        drawer(false); fold(index,false);
+        const card=$('#file-'+index);
+        card.style.scrollMarginTop=readingLine()+'px';
+        card.scrollIntoView();
+        saveFolds(); break;
+      }
+      case 'fold': fold(index,!collapsed.has(files[index].path)); saveFolds(); break;
+      case 'expand': case 'collapse': files.forEach((_,i)=>fold(i,action==='collapse')); saveFolds(); break;
+      case 'prev': case 'next': move(action==='next'?1:-1); break;
+      case 'comment': compose(anchors[b.closest('.anchor').dataset.anchor]); break;
+      case 'edit': compose(comment,comment); break;
+      case 'cancel': draft=null; drawComments(); break;
+      case 'save': case 'resolve': case 'delete': await saveNotes(action,comment); break;
+      case 'merge': mergeDialog(); break;
+      case 'changes':
+        modal('Request Changes 退回修改',`<textarea id="note" rows="5" placeholder="整体意见（可选）"></textarea>
+          ${btn('send','退回并生成反馈','class="request"')}`);
+        $('#note').value=pr.review_note||''; break;
+      case 'copy': await navigator.clipboard.writeText($('#feedback').value); b.textContent='已复制'; break;
+      case 'dismiss': panel.close(); break;
+      case 'confirm': case 'send': case 'close': case 'reopen': {
+        const label=b.textContent;
+        b.disabled=true; b.textContent='处理中…';
+        try { await decide(action); } finally { b.disabled=false; b.textContent=label; }
+        break;
+      }
+      case 'build': await build(); break;
+      case 'column': case 'fit': case 'plus': case 'minus':
+        viewer?.zoom(action); break;
+    }
+  } catch(err) {
+    if (panel.open) $('#panel-error').textContent=err.message;
+    else toast(err.message);
+  }
+});
+(id?loadDetail():list()).catch(err=>app.innerHTML=`<div class="notice bad">${esc(err.message)}</div>`);
+"""
+
+
+# Proposal reads must never trigger TeX. Only return caches for this exact
+# revision, source tree, entry point and selection, including local resources.
+PR_ROUTE = re.compile(r"/api/prs(?:/(pr-[0-9]{3,})(?:/([a-z-]+))?)?")
+PR_PAGE = re.compile(r"/prs(?:/(pr-[0-9]{3,}))?/?")
+PR_PDF = re.compile(r"(?:redline|preview)_[0-9a-f]{64}\.pdf")
+
+
+def pr_root():
+    if PAPER_DIR:
+        return PAPER_DIR
+    source = load_config().get("source_dir")
+    if not source:
+        raise ValueError("Configure paper_dir or source_dir first")
+    return (Path(WORKSPACE) / Path(source).expanduser()).resolve(strict=True)
+
+
+def preview_result(pr_id, result):
+    path = result.pop("pdf_path", None)
+    if path:
+        result["pdf_url"] = f"/api/prs/{pr_id}/pdf?file={Path(path).name}"
+    for k in ("pages", "base_pages", "page_delta", "overfull_count", "undefined_refs", "undefined_cites"):
+        result.setdefault(k, None)
+    return result
+
+
+def cached_previews(paper, detail, selection):
+    meta = detail["pr"]
+    ws = Path(WORKSPACE).resolve()
+    cache = pr_engine._safe(ws, f"prs/{meta['id']}/preview")
+    if not any(cache.glob("*.pdf")):
+        return {}
+    if selection is None:
+        selection = [n for n, f in detail["files"].items() if f["conflict_status"] != "conflict"]
+    if not selection:
+        return {}
+    names = pr_engine._select(meta, selection)
+    if any(detail["files"][n]["conflict_status"] == "conflict" for n in names):
+        return {}
+    pdf = PDF_PATH or paper / "main.pdf"
+    live = pr_engine._hash_sources(paper, ws, MAIN_TEX, pdf)
+    results = {}
+    base = latex_diff._pages(pdf)
+    for mode in ("preview", "redline"):
+        inputs = [mode, live, meta["current_rev"], names, MAIN_TEX]
+        key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+        path = pr_engine._safe(cache, f"{mode}_{key}.pdf")
+        pr_engine._safe(cache, path.with_suffix(".json").name)
+        info = pr_engine._cached(path)
+        if not info:
+            continue
+        count = info.get("pages") if mode == "preview" else results.get("preview", {}).get("pages")
+        delta = count - base if count is not None and base is not None else None
+        results[mode] = preview_result(meta["id"], dict(
+            info, ok=True, cached=True, pdf_path=str(path), mode=mode, base_pages=base, page_delta=delta,
+            page_limit=detail["page_limit"], rev=meta["current_rev"]))
+    return results
+
+
+def pr_index(counts_only):
+    prs = pr_list()
+    counts = pr_counts(prs)
+    if counts_only:
+        return dict(ok=True, counts=counts)
+    for pr in prs:
+        pr.pop("render_refs", None)
+        comments = pr_engine.get_pr_comments(WORKSPACE, pr["id"])["comments"]
+        pr["open_comments"] = sum(c["status"] == "open" for c in comments)
+        if pr["status"] in ACTIVE_PR:
+            report = pr_engine.check_pr_conflicts(WORKSPACE, pr_root(), pr["id"])
+            pr["overall_status"] = report["overall_status"]
+    return dict(ok=True, prs=prs, counts=counts)
+
+
+def pr_detail(pr_id, query):
+    paper = pr_root()
+    detail = pr_engine.get_pr_detail(WORKSPACE, paper, pr_id)
+    notes = pr_engine.get_pr_comments(WORKSPACE, pr_id)
+    with latest_snapshot("section" if has_source() else "chapter") as (directory, _):
+        latest = directory.name if directory else None
+    detail.update(comments=notes["comments"], comments_etag=notes["etag"], has_latex=has_source(),
+                  page_limit=load_config().get("page_limit"), latest_snapshot=latest, cached_previews={})
+    if detail["has_latex"] and detail["pr"]["status"] in ACTIVE_PR:
+        detail["cached_previews"] = cached_previews(paper, detail, query.get("selected_files"))
+    return detail
+
+
+def pr_action(pr_id, action, data, match):
+    """Explicitly allow fields. The client cannot override paths or compiler options."""
+    for key in ("force", "rebuild_pdf", "sync_latest", "create_snapshot"):
+        if key in data and type(data[key]) is not bool:
+            raise ValueError(f"Expected boolean {key}")
+    if "expected_rev" in data and type(data["expected_rev"]) is not int:
+        raise ValueError("Expected integer expected_rev")
+    for key in ("snapshot_label", "note", "reason", "base_url"):
+        if key in data and not isinstance(data[key], str):
+            raise ValueError(f"Expected string {key}")
+    if "selected_files" in data and (not isinstance(data["selected_files"], list)
+                                     or not data["selected_files"]):
+        raise ValueError("Select at least one file")
+    if pr_id is None or action == "update":
+        keys = ("title", "author", "source_session", "summary", "note", "files")
+        args = {k: data[k] for k in keys if k in data}
+        if "files" not in args or (not pr_id and "title" not in args):
+            raise ValueError("Expected files and a title for new proposals")
+        if pr_id:
+            try:
+                pr = pr_engine.update_pr(WORKSPACE, pr_root(), pr_id, expected_rev=data.get("expected_rev"), **args)
+            except ValueError as exc:
+                if "inactive or revision is stale" in str(exc):
+                    return dict(ok=False, status=409, error=str(exc))
+                raise
+        else:
+            pr = pr_engine.create_pr(WORKSPACE, pr_root(), **args)
+        return dict(ok=True, pr=pr, url=f"/prs/{pr['id']}")
+    pair = WORKSPACE, pr_id
+    if action == "edit":
+        rebuild = data.get("rebuild_preview")
+        if rebuild not in (None, "preview", "redline"):
+            raise ValueError("Expected redline, preview or null")
+        keys = ("file", "expected_rev", "expected_etag", "mode", "content")
+        if any(k not in data for k in keys):
+            raise ValueError("Expected file, expected_rev, expected_etag, mode and content")
+        options = {k: data[k] for k in (*keys, "start", "end", "expected_live_sha256", "note") if k in data}
+        paper = pr_root()
+        result = pr_engine.edit_pr(WORKSPACE, paper, pr_id, **options)
+        if not result["ok"]:
+            return result
+        # A preview failure must never make a successful revision look unsaved.
+        if rebuild and has_source():
+            meta = result["pr"]
+            names = data.get("selected_files")
+            if names is not None:
+                names = [n for n in meta["files"] if n in names or n == data["file"]]
+            preview = pr_engine.build_pr_pdf(WORKSPACE, paper, pr_id, mode=rebuild, selected_files=names,
+                                              main_tex=MAIN_TEX, pdf_path=PDF_PATH,
+                                              expected_rev=meta["current_rev"], page_limit=load_config().get("page_limit"))
+            result["preview"] = preview_result(pr_id, preview)
+        result["detail"] = pr_detail(pr_id, {})
+        return result
+    if action == "comments":
+        expected = match or data.get("expected_etag")
+        if not expected:
+            return dict(ok=False, status=428, error="If-Match or expected_etag is required")
+        if not isinstance(expected, str) or expected != data.get("expected_etag", expected):
+            raise ValueError("Invalid or inconsistent ETag")
+        return pr_engine.save_pr_comments(*pair, data.get("comments"), expected)
+    if action == "feedback":
+        md = pr_engine.export_review_feedback(*pair, data.get("note", ""), data.get("base_url", ""))
+        return dict(ok=True, markdown=md)
+    if action == "close":
+        return pr_engine.close_pr(*pair, data.get("reason", ""))
+    if action == "reopen":
+        return pr_engine.reopen_pr(*pair)
+    if action == "request-changes":
+        return pr_engine.request_changes_pr(*pair, data.get("note", ""))
+    if action == "merge":
+        options = {k: data[k] for k in ("expected_rev", "selected_files", "create_snapshot",
+                   "snapshot_label", "sync_latest", "rebuild_pdf") if k in data}
+        return pr_engine.merge_pr(WORKSPACE, pr_root(), pr_id, main_tex=MAIN_TEX, pdf_path=PDF_PATH, **options)
+    if action == "preview":
+        if data.get("mode") not in ("preview", "redline"):
+            raise ValueError("Expected preview or redline")
+        meta = pr_engine.get_pr(*pair)
+        if not has_source():
+            return dict(ok=False, status=422, error="LaTeX source unavailable")
+        if "selected_files" in data:
+            pr_engine._select(meta, data["selected_files"])
+        result = pr_engine.build_pr_pdf(WORKSPACE, pr_root(), pr_id, mode=data["mode"],
+                                        selected_files=data.get("selected_files"), force=data.get("force", False),
+                                        main_tex=MAIN_TEX, pdf_path=PDF_PATH, page_limit=load_config().get("page_limit"))
+        if not result["ok"]:
+            result.setdefault("status", 422)
+        return preview_result(pr_id, result)
+    return dict(ok=False, status=404, error="Unknown action")
 
 
 class StudioServer(ThreadingHTTPServer):
@@ -6201,9 +8101,12 @@ class UnifiedHandler(BaseHTTPRequestHandler):
         pass
 
     def _send_bytes(self, data, ctype, status=200, extra_headers=None):
+        self._send_stream(io.BytesIO(data), len(data), ctype, status, extra_headers)
+
+    def _send_stream(self, stream, size, ctype, status=200, extra_headers=None):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(size))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
@@ -6212,7 +8115,7 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
         try:
-            self.wfile.write(data)
+            shutil.copyfileobj(stream, self.wfile)
         except (BrokenPipeError, ConnectionResetError):
             pass  # The viewer may abort a load on navigation.
 
@@ -6265,9 +8168,69 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             headers["Content-Disposition"] = f'attachment; filename="{filename}"'
         self._send_bytes(path.read_bytes(), "application/pdf", extra_headers=headers)
 
+    def _serve_pr(self, parsed):
+        try:
+            page = PR_PAGE.fullmatch(parsed.path)
+            if self.command == "GET" and page:
+                if page[1]:
+                    pr_engine.get_pr(WORKSPACE, page[1])
+                return self._send_bytes(render_pr_html(page[1]).encode(), "text/html; charset=utf-8")
+            route = PR_ROUTE.fullmatch(parsed.path)
+            if not route:
+                return self._error(404, "Unknown proposal route")
+            pr_id, action = route.groups()
+            query = parse_qs(parsed.query, keep_blank_values=True, errors="strict")
+            if self.command == "POST":
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 <= length <= MAX_ANNOTATION_BYTES:
+                    return self._error(413, "Invalid payload size")
+                if length and self.headers.get_content_type() != "application/json":
+                    return self._error(415, "Expected application/json")
+                data = json.loads(self.rfile.read(length).decode()) if length else {}
+                if action == "comments" and isinstance(data, list):
+                    data = {"comments": data}
+                if not isinstance(data, dict):
+                    raise ValueError("Expected a JSON object")
+                result = pr_action(pr_id, action, data, self.headers.get("If-Match"))
+                headers = {"ETag": result["etag"]} if "etag" in result else None
+                return self._json(result, result.get("status", 200 if pr_id else 201), headers)
+            if not pr_id:
+                return self._json(pr_index(query.get("counts") == ["1"]))
+            if not action:
+                return self._json(pr_detail(pr_id, query))
+            if action == "source":
+                names = query.get("file", [])
+                if len(names) != 1:
+                    raise ValueError("Expected one proposal file")
+                result = pr_engine.get_pr_source(WORKSPACE, pr_root(), pr_id, names[0])
+                return self._json(result, headers={"ETag": '"' + result["etag"] + '"'})
+            if action == "comments":
+                result = pr_engine.get_pr_comments(WORKSPACE, pr_id)
+                return self._json(dict(ok=True, **result), headers={"ETag": result["etag"]})
+            if action == "pdf":
+                names = query.get("file", [])
+                if len(names) != 1 or not PR_PDF.fullmatch(names[0]):
+                    return self._error(400, "Invalid preview filename")
+                ws = Path(WORKSPACE).resolve()
+                path = ws / "prs" / pr_id / "preview" / names[0]
+                if path.resolve() != path or not path.is_file():
+                    return self._error(404, "Unknown preview")
+                with path.open("rb") as stream:
+                    self._send_stream(stream, os.fstat(stream.fileno()).st_size, "application/pdf")
+                return
+            return self._error(404, "Unknown proposal route")
+        except FileNotFoundError:
+            return self._error(404, "Proposal or source not found")
+        except (ValueError, RecursionError) as exc:
+            return self._error(400, str(exc))
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            return self._error(500, str(exc))
+
     def do_GET(self):
         if not self._local_request():
             return
+        if self.path.startswith(("/prs", "/api/prs")):
+            return self._serve_pr(urlsplit(self.path))
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
 
@@ -6284,25 +8247,16 @@ class UnifiedHandler(BaseHTTPRequestHandler):
 
         if ((parsed.path in ("/en", "/en/") and not has_source()) or
                 (parsed.path in ("/pdf", "/pdf/") and not PDF_PATH)):
-            page = ('<!doctype html><meta charset="utf-8"><title>Paper Review Studio</title>'
-                    '<p>请使用 --paper-dir 指定 LaTeX 稿件，或用 --pdf 打开 PDF。</p>'
-                    '<a href="/">返回 Markdown</a>')
+            page = render_pr_html(unavailable=parsed.path.rstrip("/"))
             return self._send_bytes(page.encode(), "text/html; charset=utf-8")
         if parsed.path.startswith("/api/pdf/") and not PDF_PATH:
             return self._error(404, "Configure --pdf or --paper-dir to view a PDF")
         if parsed.path in ("/", "/index.html"):
             vs = list_versions(os.path.join(WORKSPACE, "versions"))
-            default_base = vs[-2] if len(vs) >= 2 else (vs[0] if vs else "v1")
-            default_target = vs[-1] if vs else "v1"
             sources = source_files("chapter")
-            if any(writable(path) for _, path in sources.values()):
+            if sources:
                 vs.append("live")
-            base_v = qs.get("base", [default_base])[0]
-            target_v = qs.get("target", [default_target])[0]
-            if base_v not in vs:
-                base_v = default_base
-            if target_v not in vs:
-                target_v = default_target
+            base_v, target_v = markdown_pair(vs, sources, qs)
             md_html = render_html(base_v, target_v, vs, sources=sources)
             self._send_bytes(md_html.encode("utf-8"), "text/html; charset=utf-8")
 
@@ -6332,6 +8286,9 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             self._send_bytes(FAVICON_SVG, "image/svg+xml; charset=utf-8",
                              extra_headers={"Cache-Control": "public, max-age=86400"})
 
+        elif parsed.path == "/assets/pr-worker.js":
+            self._send_bytes(PR_WORKER, MIME_MAP[".js"])
+
         elif parsed.path == "/assets/edit-worker.js":
             self._send_bytes(EDIT_WORKER, MIME_MAP[".js"])
 
@@ -6344,6 +8301,8 @@ class UnifiedHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._local_request():
             return
+        if self.path.startswith("/api/prs"):
+            return self._serve_pr(urlsplit(self.path))
         route = urlparse(self.path).path
         if route in ("/api/en/snapshot", "/api/pdf/redline") and not has_source():
             return self._error(409, "Configure --paper-dir to use LaTeX tools")
@@ -6353,8 +8312,8 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             if not BUILD_LOCK.acquire(blocking=False):
                 return self._error(409, "LaTeX 编译正在进行，请稍后再试")
             try:
-                report = rebuild_latex_pdf()
-            except OSError as exc:
+                report = rebuild_live_pdf()
+            except (OSError, ValueError) as exc:
                 return self._error(500, str(exc))
             finally:
                 BUILD_LOCK.release()

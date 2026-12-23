@@ -34,14 +34,15 @@ class TabLabelTests(unittest.TestCase):
                         "/": server.render_html("v1", "v1", ["v1"]),
                         "/en": server.render_en_html({}),
                         "/pdf": server.render_pdf_html(),
+                        "/prs": server.render_pr_html(),
                     }
-                    labels = dict(zip(pages, map(html.escape, expected)))
+                    labels = dict(zip(pages, map(html.escape, (*expected, "PRs"))))
                     for route, page in pages.items():
                         with self.subTest(route=route, config=overrides):
                             switches = re.findall(r'<nav class="tone-seg studio-switch"[^>]*>(.*?)</nav>', page)
                             self.assertTrue(switches)
                             for switch in switches:
-                                links = re.findall(r'href="([^"]+)"[^>]*>([^<]*)</a>', switch)
+                                links = re.findall(r'href="([^"]+)"[^>]*><span>([^<]*)</span>', switch)
                                 self.assertEqual(links, list(labels.items()))
                                 self.assertIn(f'href="{route}" data-active="true" aria-current="page"', switch)
                             title = re.search(r"<title>(.*?)</title>", page).group(1)

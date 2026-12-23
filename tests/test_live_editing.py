@@ -1,5 +1,7 @@
 """Regression tests for source edits. No running server or TeX installation required."""
+import hashlib
 import json
+import re
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -31,8 +33,144 @@ class EditingTests(unittest.TestCase):
 
     def configure(self, source):
         self.config.write_text(json.dumps({
-            "source_dir": source, "chapters": [{"id": "ch0", "file": self.md.name}],
+            "source_dir": source, "chapters": [{"id": "ch0", "title": "First", "file": self.md.name}],
         }))
+
+    def snapshot_tex(self):
+        return latex.snapshot_en_version(self.ws, self.live, main_tex=self.tex.name)
+
+    def assert_manifest(self, first, pages):
+        entries = json.loads((self.ws / "en_versions/manifest.json").read_bytes())["versions"]
+        self.assertEqual(entries[0], first)
+        self.assertEqual(entries[1]["pages"], pages)
+        for entry in entries:
+            for name, digest in entry["files_sha256"].items():
+                data = (self.ws / "en_versions" / entry["id"] / name).read_bytes()
+                self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+        self.assertIn("main.pdf", entries[1]["files_sha256"])
+
+    def test_edit_latest_tex_rebuild_and_redline(self):
+        self.tex.write_text(r"\begin{document}\input{sections/summary}\end{document}")
+        name = "sections/summary.tex"
+        section = self.live / name
+        section.parent.mkdir()
+        section.write_text("First")
+        first = self.snapshot_tex()
+        section.write_text("Second")
+        self.snapshot_tex()
+
+        def compile_stub(directory, paper, workspace, main, base, target):
+            (directory / "redline.pdf").write_bytes(target[name])
+            return 1
+
+        def rebuild_stub(directory, main):
+            pdf = directory / "article.pdf"
+            pdf.write_bytes(b"%PDF-" + (directory / name).read_bytes())
+            return pdf, "Output written on article.pdf (2 pages, 123 bytes)."
+
+        def redline():
+            return server.redline_report("en-v1", "en-v2")
+
+        with patch.object(latex, "_compile", side_effect=compile_stub), \
+                patch.object(latex, "compile_pdf", side_effect=rebuild_stub):
+            self.assertTrue(redline()["ok"])
+            self.assertTrue(redline()["cached"])
+            payload = dict(section=latex.section_id(name), content="Updated", rebuild=True,
+                           target="en-v1", path="../en-v1/article.tex")
+            status, result = server.save_source("section", payload, server.etag(section.read_bytes()))
+            self.assertEqual((status, result["latest"], result["build"]["pages"]), (200, "en-v2", 2))
+            for folder in (self.live, self.ws / "en_versions/en-v2"):
+                self.assertEqual((folder / name).read_bytes(), b"Updated")
+                self.assertEqual((folder / "main.pdf").read_bytes(), b"%PDF-Updated")
+            self.assert_manifest(first, 2)
+            self.assertIn(name, server.latex_versions()[-2]["files_sha256"])
+            self.assertFalse((self.ws / "en_versions/en-v1/main.pdf").exists())
+            refreshed = redline()
+            self.assertFalse(refreshed["cached"])
+            self.assertEqual(Path(refreshed["pdf_path"]).read_bytes(), b"Updated")
+            self.assertTrue(redline()["cached"])
+
+    def test_markdown_edit_updates_latest_only(self):
+        before = self.md.read_bytes()
+        server.snapshot_markdown()
+        server.snapshot_markdown()
+        payload = dict(chapter="ch0", content="Edited", start_line=1, end_line=1,
+                       expected_block_text="First", target="v1", file="../v1/one.md")
+        status, result = server.save_source("chapter", payload, server.etag(before))
+        self.assertEqual((status, result["latest"]), (200, "v2"))
+        self.assertEqual(self.md.read_bytes(), b"Edited\r\n\r\nSecond\r\n")
+        self.assertEqual((self.ws / "versions/v2/one.md").read_bytes(), self.md.read_bytes())
+        self.assertEqual(server.save_source("chapter", payload, server.etag(before))[0], 412)
+        self.assertEqual((self.ws / "versions/v1/one.md").read_bytes(), before)
+
+    def test_standalone_pdf_only_syncs_matching_tex_and_bib(self):
+        self.tex.write_text(r"\begin{document}Text\bibliography{refs}\end{document}")
+        bib = self.live / "refs.bib"
+        bib.write_text("One")
+        first = self.snapshot_tex()
+        self.snapshot_tex()
+        saved = self.ws / "en_versions/en-v2/main.pdf"
+        with patch.object(latex, "rebuild_pdf", return_value="Output written on article.pdf (3 pages)."):
+            self.pdf.write_bytes(b"%PDF-Matching")
+            self.assertTrue(server.rebuild_live_pdf()["ok"])
+            self.assertEqual(saved.read_bytes(), self.pdf.read_bytes())
+            self.pdf.write_bytes(b"%PDF-External")
+            self.assertEqual(server.latex_pair(server.latex_versions(), {}), ("en-v1", "en-v2"))
+            for path in (bib, self.tex):
+                before = path.read_bytes()
+                path.write_bytes(before + b" updated")
+                self.assertEqual(server.latex_pair(server.latex_versions(), {}), ("en-v2", "live"))
+                self.assertTrue(server.rebuild_live_pdf()["ok"])
+                self.assertEqual(saved.read_bytes(), b"%PDF-Matching")
+                path.write_bytes(before)
+        self.assert_manifest(first, 3)
+        self.assertFalse((self.ws / "en_versions/en-v1/main.pdf").exists())
+
+    def test_bare_routes_show_external_edits_and_respect_explicit_pairs(self):
+        for _ in range(2):
+            server.snapshot_markdown()
+            self.snapshot_tex()
+
+        def check(route, base, target):
+            handler = object.__new__(server.UnifiedHandler)
+            handler.path = route
+            with patch.object(handler, "_local_request", return_value=True), \
+                    patch.object(handler, "_send_bytes") as send:
+                handler.do_GET()
+            page = send.call_args.args[0].decode()
+            for key, version in [("base", base), ("target", target)]:
+                options = re.search(f'<select[^>]*id="sel-{key}"[^>]*>(.*?)</select>', page, re.S)
+                self.assertIn(f'<option value="{version}" selected>', options[1])
+
+        for route, path, key, prefix in [("/en", self.tex, "section", "en-"), ("/", self.md, "chapter", "")]:
+            a, b = prefix + "v1", prefix + "v2"
+            check(route, a, b)
+            path.write_bytes(b"External")
+            check(route, b, "live")
+            check(f"{route}?base={a}&target={b}", a, b)
+            payload = {key: path.name, "content": "From editor"}
+            self.assertEqual(server.save_source(key, payload, server.etag(path.read_bytes()))[0], 200)
+            check(route, a, b)
+
+    def test_snapshot_sync_rejects_symlinks_and_rolls_back_manifest_failure(self):
+        for _ in range(2):
+            server.snapshot_markdown()
+            self.snapshot_tex()
+        before = self.md.read_bytes()
+        latest = self.ws / "versions/v2/one.md"
+        latest.unlink()
+        latest.symlink_to(self.ws / "versions/v1/one.md")
+        with self.assertRaises(PermissionError):
+            server.save_source("chapter", dict(chapter="ch0", content="no"), server.etag(before))
+        self.assertEqual(latest.read_bytes(), before)
+        self.assertEqual(self.md.read_bytes(), before)
+        before = self.tex.read_bytes()
+        with patch.object(latex, "_write_json", side_effect=OSError("manifest write failed")):
+            with self.assertRaises(OSError):
+                server.save_source("section", dict(section=self.tex.name, content="no"), server.etag(before))
+        self.assertEqual(self.tex.read_bytes(), before)
+        for version in ("en-v1", "en-v2"):
+            self.assertEqual((self.ws / "en_versions" / version / self.tex.name).read_bytes(), before)
 
     def test_markdown_line_spans_and_exact_replacement(self):
         text = ("# 🧪\r\n\r\n  Paragraph\r\ncontinued\r\n- Item\r\n  more\r\n"
@@ -126,6 +264,9 @@ class EditingTests(unittest.TestCase):
             self.assertFalse(server.can_rebuild())
 
     def test_failed_build_preserves_repair_range_after_reparse(self):
+        first = self.snapshot_tex()
+        self.pdf.write_bytes(b"%PDF-previous")
+        previous = self.snapshot_tex()
         block, = latex.section_blocks(self.tex.read_text(), main=True)
         bad = "\\section{unfinished\n\n\\textbf{<draft>"
         payload = dict(section=self.tex.name, content=bad, rebuild=True, expected_block_text=block.raw,
@@ -135,9 +276,15 @@ class EditingTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(report["saved"])
         self.assertFalse(report["build"]["ok"])
+        latest = self.ws / "en_versions/en-v2"
+        self.assertEqual((latest / self.tex.name).read_bytes(), self.tex.read_bytes())
+        self.assertEqual((latest / "main.pdf").read_bytes(), b"%PDF-previous")
+        self.assert_manifest(first, previous["pages"])
         # The broken revision remains viewable even after reloading.
         diff = latex.build_en_section_diff(self.ws, self.live, "live", "live", self.tex.name)
         self.assertIn("&lt;draft&gt;", diff["sections"][0]["blocks"][-1]["clean"])
         payload.update(content="Fixed", expected_block_text=bad, raw_end=report["raw_end"], rebuild=False)
         self.assertEqual(server.save_source("section", payload, report["etag"])[0], 200)
         self.assertEqual(self.tex.read_text(), "\\begin{document}\nFixed\n\\end{document}\n")
+        self.assertEqual((latest / self.tex.name).read_bytes(), self.tex.read_bytes())
+        self.assert_manifest(first, previous["pages"])
