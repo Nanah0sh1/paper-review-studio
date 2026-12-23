@@ -1,6 +1,10 @@
 # Paper Review Studio
 
-A reusable agent skill and local review studio for Markdown drafts, LaTeX revisions and annotated PDFs. Reviewers can work by chapter, compare saved versions and return margin notes to the author.
+**English** | [简体中文](./README.zh-CN.md)
+
+> **In short:** A local, offline review studio built for human–AI academic paper writing. Instead of reading raw diffs in a chat window or letting agents overwrite your manuscript directly, you can compare Markdown drafts and LaTeX sources word-by-word, annotate or edit inline, inspect `latexdiff` redline PDFs and page limits, and review GitHub-style agent PRs in one browser workspace (desktop & mobile)—merging changes into your paper only when you approve them.
+
+Packaged as both a reusable agent skill and a four-view local review server (**Markdown · LaTeX · PDF · PRs**) with chapter-level version history, offline KaTeX/PDF.js rendering, and margin notes.
 
 ## What's new in v2
 
