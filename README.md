@@ -4,7 +4,42 @@
 
 > **In short:** A local, offline review studio built for human–AI academic paper writing. Instead of reading raw diffs in a chat window or letting agents overwrite your manuscript directly, you can compare Markdown drafts and LaTeX sources word-by-word, annotate or edit inline, inspect `latexdiff` redline PDFs and page limits, and review GitHub-style agent PRs in one browser workspace (desktop & mobile)—merging changes into your paper only when you approve them.
 
-Packaged as both a reusable agent skill and a four-view local review server (**Markdown · LaTeX · PDF · PRs**) with chapter-level version history, offline KaTeX/PDF.js rendering, and margin notes.
+Packaged as both a reusable agent skill and a four-view local review server (**Markdown · LaTeX · PDF · PRs**) with chapter-level version history, offline KaTeX/PDF.js rendering, EN/ZH interface switching, and margin notes.
+
+## Recommended Workflow: Chat to Write, Studio to Review
+
+Most manuscript revisions happen inside your AI agent chat (Antigravity, Claude Code, Codex, Paseo, etc.)—discussing structure, running parallel section reviews, or rewriting drafts. Paper Review Studio sits alongside that chat so you never have to audit long diffs or check LaTeX layout inside a terminal or chat box.
+
+```mermaid
+flowchart LR
+  C["1. AI Agent Chat<br/>Review, rewrite, polish"] -->|"Direct edit + snapshot"| V["2A. Studio Diff & PDF<br/>/ · /en · /pdf"]
+  C -->|"Explicit PR (no live write)"| P["2B. Studio PR Review<br/>/prs/pr-001"]
+  V -->|"Double-click tiny fixes<br/>or leave margin notes"| F["3. Back to Agent Chat<br/>Read notes & iterate"]
+  P -->|"Diff + double-click Visual edit<br/>+ sandbox Redline PDF"| D{"Approve?"}
+  D -->|"Merge (3-way + auto rollback)"| V
+  D -->|"Request Changes → Copy"| C
+  F --> C
+```
+
+Use whichever loop matches the risk of the current pass:
+
+### Loop A · Fast Iteration (Direct Chat Edits → Visual Diff & Annotations)
+Best for early drafting, major rewrites, or multi-pass polishing where you want fast turnaround:
+1. **Keep the studio open**: Initialize `.review-studio` (`v1` / `en-v1`) and leave `review_server.py` running in the background.
+2. **Edit in your agent chat**: Ask your agent (or parallel chapter-review agents) to revise chapters and save a snapshot (`v2`, `en-v2`, …), or simply edit live files directly (`latest → live` appears automatically).
+3. **Inspect visually in the browser**: Open `/` (Markdown), `/en` (LaTeX word-level diff), or `/pdf` (`latexdiff` redline PDF) on desktop or phone to verify every changed word, formula, table cell, and page count.
+4. **Fix small things yourself, send big things back to chat**:
+   - **Tiny wording tweaks**: Double-click any paragraph to edit directly in place (LaTeX paragraphs open in **Visual** mode with locked citation/ref/math chips, so typing `15%` auto-escapes cleanly).
+   - **Substantive feedback**: Highlight text or Shift-drag regions on `/pdf` to leave margin notes, then tell your agent in chat: *"Read the open notes in `.review-studio/user_annotations.json` (or `en_annotations.json` / `pdf_annotations.json`) and address them chapter by chapter."*
+
+### Loop B · Safe Polish & Multi-Agent Editing (Agent PR → Review & Redline → Merge)
+Best for late-stage camera-ready polishing, sensitive claims, or running multiple agents on overlapping files (e.g., two agents editing `references.bib`):
+1. **Ask the agent to submit a PR**: Tell your agent explicitly in chat: *"Do not edit `paper/` directly—submit your proposed edits as a PR to Paper Review Studio."* (PR submission is strictly opt-in; agents never create unsolicited PRs.)
+2. **Audit in `/prs/<id>`**: Review rendered KaTeX diffs and line-numbered source diffs file by file. Double-click any paragraph to polish wording right inside the PR (creating `rev 2` without touching `paper/`).
+3. **Verify layout in a sandbox**: Open **Redline PDF** and **Preview PDF** to confirm exact page counts, `Overfull \hbox` warnings, and unresolved citations before touching the live manuscript.
+4. **Merge or bounce back**:
+   - Click **Merge** to apply selected files with automatic three-way merge protection, PDF rebuild, and compile-failure rollback.
+   - Or add inline review comments, click **Request Changes → Copy**, and paste the structured feedback straight back into the agent chat to push `rev 2` to the same PR.
 
 ## What's new in v2
 
@@ -170,14 +205,6 @@ Each edit checks the SHA-256 ETag of the complete file. If another writer change
 For client integrations, read `GET /api/md/source?chapter=<id>` or `GET /api/en/source?section=<id>`. Send the returned ETag in `If-Match` or `expected_etag` with JSON to `POST /api/md/edit` or `POST /api/en/edit`. Include the same `chapter` or `section`, replacement `content`, and `mode` (`file` or `block`). Block edits require `expected_block_text` and the returned half-open Unicode character offsets `raw_start` and `raw_end`. Markdown also accepts one-based inclusive `start_line` and `end_line`. Missing preconditions return HTTP 428. A stale revision or block returns HTTP 412 with current content and ETag. For LaTeX, set `rebuild: true` and check `saved` and `build.ok` separately. To capture a Markdown snapshot, post `{}` or a JSON object with a `label` to `/api/md/snapshot`.
 
 Run the parser, cache and editing tests with `python3 -m unittest discover -s tests`. They require only the Python standard library.
-
-## Workflow Overview（中文简述）
-
-1. **初始化与起服务**：用 `init_workspace.py` 扫描论文各章节生成 `v1` 快照，启动本地 Tone UI 审稿网页（支持任意版本并排 diff、Markdown 表格单元格级 diff、离线 KaTeX 公式、右侧 Google Docs 风格批注栏）。
-2. **分节并行 PC 评审**：按 `review_config.json` 自动切分的 4 个 Part，并行派出 4 个只读评审代理，对标目标顶会录用论文给出结构、方法与实验意见；确认修改后打 `v2`。
-3. **可视化批注与闭环裁决**：作者在网页直接划词批注，主控代理读取 `user_annotations.json` 并按章节回派给对应的原审稿代理评估风险与折中方案；拍板修改后归档旧批注并打 `v3`。
-4. **全稿降调与术语精校**：对定型结构并行执行“去夸张修饰词”与“顶会地道术语/语病”两轮专项扫稿，分别打 `v4 / v5`。
-5. **一键导出 PDF**：随时用 `export_pdf.py` 导出任意版本的 Tone UI 风格 A4 PDF 离线通读或发给合作者。
 
 ---
 
