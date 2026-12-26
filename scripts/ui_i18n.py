@@ -550,6 +550,7 @@ MESSAGES = {
     "pr.previewNotice": ("Build the merged draft in a sandbox. Live files stay unchanged.",
                          "在独立沙盒中编译合并后的候选稿，不修改原稿。"),
     "pr.building": ("Building…", "编译中…"),
+    "pr.buildingSandbox": ("Compiling the selected files in the PR sandbox…", "正在 PR 沙盒中编译所选文件…"),
     "pr.rebuild": ("Rebuild", "重新构建"),
     "pr.buildRedline": ("Build Redline PDF", "生成红线 PDF"),
     "pr.buildPreview": ("Build Preview PDF", "生成预览 PDF"),

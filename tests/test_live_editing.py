@@ -39,6 +39,14 @@ class EditingTests(unittest.TestCase):
     def snapshot_tex(self):
         return latex.snapshot_en_version(self.ws, self.live, main_tex=self.tex.name)
 
+    def test_build_storage_is_not_editable(self):
+        for name in ("build_cache/live/item.tex", "sub/.warm_preview/item.tex"):
+            path = self.live / name
+            path.parent.mkdir(parents=True)
+            path.write_text("Example")
+            with self.assertRaises(PermissionError):
+                server.live_path(self.live, name, (".tex",))
+
     def assert_manifest(self, first, pages):
         entries = json.loads((self.ws / "en_versions/manifest.json").read_bytes())["versions"]
         self.assertEqual(entries[0], first)
@@ -59,11 +67,11 @@ class EditingTests(unittest.TestCase):
         section.write_text("Second")
         self.snapshot_tex()
 
-        def compile_stub(directory, paper, workspace, main, base, target):
+        def compile_stub(directory, paper, workspace, main, base, target, **kwargs):
             (directory / "redline.pdf").write_bytes(target[name])
             return 1
 
-        def rebuild_stub(directory, main):
+        def rebuild_stub(directory, main, **kwargs):
             pdf = directory / "article.pdf"
             pdf.write_bytes(b"%PDF-" + (directory / name).read_bytes())
             return pdf, "Output written on article.pdf (2 pages, 123 bytes)."

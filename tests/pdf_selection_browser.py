@@ -74,8 +74,9 @@ def select_and_copy(page, stage, phrase, *, method="drag", annotate=False):
         }""")
     bubble = page.locator("#sel-bubble .sel-action")
     if annotate:
-        # Wait through the touch selectionchange debounce or desktop pointerup.
+        # A long drag can show a partial quote before the final selectionchange.
         expect(bubble).to_be_visible()
+        expect(page.locator("#sel-bubble .sel-preview")).to_have_text(phrase)
     selected = page.evaluate("getSelection().toString()")
     assert selected == phrase, (phrase, selected)
     page.evaluate("""() => {

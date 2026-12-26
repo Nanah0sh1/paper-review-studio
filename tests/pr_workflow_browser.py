@@ -219,9 +219,10 @@ def verify(page, url, draft, mobile, scheme):
     expect(loc(".changes_requested")).to_be_visible()
     expect(loc(".pr-count")).to_have_text("1")
     original = (draft / "main.pdf").read_bytes()
+    builds = []
+    page.on("request", lambda r: builds.append(r.post_data_json) if r.method == "POST" and r.url.endswith("/preview") else None)
     for mode in ("redline", "preview"):
         action(mode)
-        action("build")
         try:
             loc("#sheets canvas[data-rendered]").first.wait_for(timeout=30000)
         except Exception:
@@ -245,18 +246,31 @@ def verify(page, url, draft, mobile, scheme):
             page.wait_for_function("document.querySelector('#sheets').scrollLeft>80")
             gesture(session, (130, 340, -70, 0), (240, 340, 70, 0))
             page.wait_for_function("visualViewport.scale>1")
+            # Let Chrome finish applying the pinch before resetting the viewport.
+            page.evaluate("() => new Promise(done => requestAnimationFrame(()=>requestAnimationFrame(done)))")
             session.send("Emulation.setPageScaleFactor", {"pageScaleFactor": 1})
+            page.wait_for_function("visualViewport.scale===1")
+            session.detach()
         action("fit")
         loc(".sheet").last.scroll_into_view_if_needed()
         loc(".sheet").last.locator("canvas[data-rendered]").wait_for()
         bounds(page, mobile)
+    assert [r["mode"] for r in builds] == ["redline", "preview"]
+    assert all(not r["force"] for r in builds)
     assert (draft / "main.pdf").read_bytes() == original
     assert (draft / "sample.tex").read_text() == TEXT
     page.reload()
     expect(loc("[data-do=preview]")).to_have_attribute("aria-pressed", "true")
     expect(loc("#telemetry")).to_contain_text("Cached")
     loc("#sheets canvas[data-rendered]").first.wait_for()
+    assert len(builds) == 2
     check_pdf_download(page, "preview", "en", mobile)
+    # An explicit rebuild still bypasses a valid cache.
+    with page.expect_response(lambda r: r.url.endswith("/preview")) as rebuilt:
+        action("build")
+    assert not rebuilt.value.json()["cached"] and builds[-1]["force"]
+    expect(loc("[data-do=build]")).to_be_enabled()
+    loc("#sheets canvas[data-rendered]").first.wait_for()
     action("merge")
     expect(loc("dialog")).to_contain_text("Fast-Forward")
     action("confirm")
@@ -268,6 +282,10 @@ def verify(page, url, draft, mobile, scheme):
     assert (draft.parent / "en_versions/en-v1/main.pdf").read_bytes() == (draft / "main.pdf").read_bytes()
     expect(loc("#file-2 input")).to_be_disabled()
     expect(loc(".file-edit,.edit-trigger,.resolve-edit")).to_have_count(0)
+    action("redline")
+    expect(loc("[data-do=build]")).to_be_disabled()
+    action("files")
+    assert len(builds) == 3
     expect(loc("[data-do=source]")).to_have_attribute("aria-pressed", "true")
     action("rendered")
     expect(loc("#file-2 .prose ins").first).to_be_visible()
@@ -287,10 +305,19 @@ def verify(page, url, draft, mobile, scheme):
     expect(loc("#file-1 input")).not_to_be_checked()
     expect(loc("#file-0 input")).to_be_checked()
     loc("#file-1 input").check()
+    action("preview")
+    expect(loc("[data-do=build]")).to_be_disabled()
+    action("files")
     action("merge")
     expect(loc("[data-do=confirm]")).to_be_disabled()
     action("dismiss")
     loc("#file-1 input").uncheck()
+    loc("#file-0 input").uncheck()
+    action("redline")
+    expect(loc("[data-do=build]")).to_be_disabled()
+    action("files")
+    loc("#file-0 input").check()
+    assert len(builds) == 3
     action("merge")
     expect(loc('dialog [data-i18n="pr.selected"]')).to_contain_text("1 / 2")
     loc("#new-version").check()
@@ -306,6 +333,10 @@ def verify(page, url, draft, mobile, scheme):
     action("close")
     expect(loc(".pr-count")).to_have_text("")
     expect(loc(".file-edit,.edit-trigger,.resolve-edit")).to_have_count(0)
+    action("preview")
+    expect(loc("[data-do=build]")).to_be_disabled()
+    action("files")
+    assert len(builds) == 3
     action("reopen")
     expect(loc(".pr-count")).to_have_text("1")
     before = (draft / "main.pdf").read_bytes()

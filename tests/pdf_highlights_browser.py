@@ -55,7 +55,8 @@ def run_for(sheet, phrase):
 
 def check_label(page, lang, count):
     pill = page.locator("#hl-pill")
-    expect(pill).to_be_enabled()
+    # A cold PR tab compiles TeX before the highlight controls mount.
+    expect(pill).to_be_enabled(timeout=30000)
     expect(pill).to_have_text(("Highlights " if lang == "en" else "标黄 ") + str(count))
     bounds(page, page.viewport_size["width"] == 390)
     if page.viewport_size["width"] == 390 and page.locator("#sheets").count():
@@ -235,7 +236,8 @@ def proposal(page, url, draft, lang):
     key = post(page, url + "/api/prs", dict(title="Example", files={"sample.tex": INITIAL}))["pr"]["id"]
     api = url + "/api/prs/" + key
     path = draft.parent / "prs" / key / "highlights.json"
-    post(page, api + "/preview", dict(mode="preview"))
+    builds = []
+    page.on("request", lambda r: builds.append(r.post_data_json) if r.method == "POST" and r.url == api + "/preview" else None)
     page.goto(url + "/prs/" + key + "?lang=" + lang)
     page.locator("[data-do=preview]").click()
     first, second = stage(page, 1, True), stage(page, 2, True)
@@ -245,18 +247,60 @@ def proposal(page, url, draft, lang):
     check_edit(page, second, B)
     select_and_copy(page, second, B)
     assert json.loads(path.read_bytes()) == [a, b]
+    assert len(builds) == 1 and builds.pop()["mode"] == "preview"
+    page.locator("[data-do=column]").click()
+    second.evaluate("""el=>{
+        scrollBy(0,el.getBoundingClientRect().top+45);
+        document.querySelector('#sheets').scrollLeft=74;
+    }""")
+    second.locator("canvas[data-rendered]").wait_for()
+    settle(page)
+    position = second.bounding_box()
+    saved = page.evaluate("""JSON.parse(localStorage[Object.keys(localStorage)
+        .find(k=>k.startsWith('prs_pr_pos:') && k.endsWith(location.pathname))]).preview""")
+    assert saved["page"] == 2 and saved["zoom"] == "col" and saved["ratio"] > 0 and saved["leftRatio"] > 0
+    # Force lifecycle events in the interval before PDF.js has a scroll surface.
+    page.add_init_script("""
+        const observer = new MutationObserver(()=>{
+            const status=document.querySelector('#build-result [data-i18n="pr.buildingSandbox"]');
+            if (!status) return;
+            observer.disconnect();
+            const button=document.querySelector('[data-do=build]');
+            dispatchEvent(new Event('beforeunload'));
+            dispatchEvent(new Event('pagehide'));
+            const key=Object.keys(localStorage).find(k=>k.startsWith('prs_pr_pos:') && k.endsWith(location.pathname));
+            window.duringBuild={disabled:button.disabled, label:button.textContent, status:status.textContent,
+                sheets:!!document.querySelector('#sheets'), position:JSON.parse(localStorage[key]).preview};
+        });
+        observer.observe(document,{childList:true,subtree:true});
+    """)
     rev = post(page, api + "/update", dict(expected_rev=1, files={
-        "sample.tex": INITIAL.replace(A, "Another example phrase")}))
+        "sample.tex": INITIAL.replace(A, "Another example phrase").replace("The earlier", "The newer")}))
     assert rev["pr"]["current_rev"] == 2
-    post(page, api + "/preview", dict(mode="preview"))
-    post(page, api + "/preview", dict(mode="redline"))
     page.reload()
     check_label(page, lang, 1)
+    state = page.evaluate("window.duringBuild")
+    assert state["disabled"] and not state["sheets"] and state["position"] == saved, state
+    assert state["label"] == ("Building…" if lang == "en" else "编译中…")
+    assert ("Compiling" if lang == "en" else "正在") in state["status"]
+    expect(second.locator(".textLayer")).to_contain_text("The newer")
+    expect(page.locator("#page")).to_have_attribute("data-position", "2/2\n185%")
+    settle(page)
+    after = second.bounding_box()
+    assert all(abs(position[k] - after[k]) <= 2 for k in position), (position, after)
+    assert abs(page.locator("#sheets").evaluate("el=>el.scrollLeft") - 74) <= 2
+    assert builds == [dict(mode="preview", expected_rev=2, selected_files=["sample.tex"], force=False)], builds
+    builds.clear()
     records = json.loads(path.read_bytes())
     assert len(records) == 1 and records[0]["id"] == b["id"]
     assert records[0]["pdf_fingerprint"] != b["pdf_fingerprint"]
     verify_rect(second, B, b["id"])
     check_copy(page, records, lang)
+    page.reload()
+    check_label(page, lang, 1)
+    expect(page.locator('#telemetry [data-i18n="pr.cached"]')).to_be_visible()
+    verify_rect(second, B, b["id"])
+    assert not builds
     # A mark absent from redline must remain on disk and in the list.
     current = page.request.get(api + "/highlights").json()
     missing = dict(a, quote="A phrase absent from this view")
@@ -264,6 +308,7 @@ def proposal(page, url, draft, lang):
     original = path.read_bytes()
     page.locator("[data-do=redline]").click()
     check_label(page, lang, 2)
+    assert len(builds) == 1 and builds.pop()["mode"] == "redline"
     verify_rect(second, B, b["id"])
     assert path.read_bytes() == original
     page.locator("[data-do=column]").click()
@@ -276,6 +321,32 @@ def proposal(page, url, draft, lang):
     page.locator(".hl-list .hl-remove").first.click()
     check_label(page, lang, 1)
     assert json.loads(path.read_bytes()) == records
+    # A new revision on Files Changed is inert until the reader opens a PDF.
+    for rev, content in ((3, INITIAL.replace(A, "Updated again")), (4, r"\BrokenCommand")):
+        page.locator("[data-do=files]").click()
+        post(page, api + "/update", dict(expected_rev=rev-1, files={"sample.tex": content}))
+        page.reload()
+        expect(page.locator(".history li")).to_have_count(rev)
+        expect(page.locator("[data-do=files]")).to_have_attribute("aria-pressed", "true")
+        assert not builds
+        page.locator("[data-do=preview]").click()
+        if rev == 3:
+            check_label(page, lang, 1)
+            second.locator("canvas[data-rendered]").wait_for()
+        else:
+            failure = page.locator('#build-result [data-i18n="pr.buildFailed"]')
+            expect(failure).to_be_visible(timeout=30000)
+            page.locator("#build-result summary").click()
+            expect(page.locator("#build-result pre")).to_contain_text("Undefined control sequence")
+            page.locator("[data-do=files]").click()
+            page.locator("[data-do=preview]").click()
+            settle(page)
+            expect(failure).to_be_visible()
+            expect(page.locator("[data-do=build]")).to_be_enabled()
+        assert len(builds) == 1 and builds.pop()["expected_rev"] == rev
+    page.locator("[data-do=build]").click()
+    expect(failure).to_be_visible(timeout=30000)
+    assert len(builds) == 1 and builds[0]["expected_rev"] == 4
     assert tree(draft) == before
 
 

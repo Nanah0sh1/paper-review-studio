@@ -40,7 +40,7 @@ _ACTIVE = ("open", "changes_requested")
 _MD = (".md", ".markdown")
 _TEX = (".tex", ".bib", ".sty", ".cls")
 _STORAGE = {"prs", "versions", "en_versions", "en_diffs", "live_synctex", "review_config.json",
-            "pdf_highlights.json"}
+            "build_cache", "pdf_highlights.json"}
 
 
 def _server():
@@ -749,11 +749,11 @@ def _sources(paper, workspace, main_tex, pdf):
     excluded = {pdf, paper / "main.pdf", paper / Path(main_tex).with_suffix(".pdf")}
     for directory, dirs, names in os.walk(paper):
         here = Path(directory)
-        dirs[:] = [d for d in dirs if d != ".git" and not (here / d).is_symlink()
+        dirs[:] = [d for d in dirs if d != ".git" and not latex._cache_path(Path(d)) and not (here / d).is_symlink()
                    and here / d != workspace and not (here == workspace and d in _STORAGE)]
         for name in names:
             path = here / name
-            if (path in excluded or path.is_symlink() or not path.is_file() or latex._is_output(path)
+            if (path in excluded or path.is_symlink() or not path.is_file() or latex._is_output(Path(name))
                     or name == ".DS_Store" or (here == workspace and name in _STORAGE)):
                 continue
             yield path.relative_to(paper).as_posix(), path
@@ -901,7 +901,7 @@ def build_pr_pdf(workspace, paper_dir, pr_id, mode="redline", selected_files=Non
                         path.parent.mkdir(parents=True, exist_ok=True)
                         path.write_bytes(state["merged_text"].encode())
                 if mode == "preview":
-                    built, log = latex.compile_pdf(staged, main_tex)
+                    built, log = latex.compile_pdf(staged, main_tex, warm_cache=_safe(cache, ".warm_preview"))
                     log_file = staged / Path(main_tex).with_suffix(".log")
                     if log_file.is_file():
                         log = log_file.read_text(errors="replace")
@@ -916,7 +916,8 @@ def build_pr_pdf(workspace, paper_dir, pr_id, mode="redline", selected_files=Non
                     target = latex._sources(staged, main_tex)[0]
                     # _compile flattens both sides, combines bibliographies and
                     # links resources only from our disposable copy.
-                    pages = latex._compile(red, staged, ws, main_tex, base, target)
+                    pages = latex._compile(red, staged, ws, main_tex, base, target,
+                                           warm_cache=_safe(cache, ".warm_redline"))
                     built = red / "redline.pdf"
                     if pages is None:
                         pages = _compile_stats((red / "redline.log").read_text(errors="replace"))["pages"]
@@ -1039,7 +1040,7 @@ def _invalidate(ws):
 def _pdf_dest(ws, paper, pdf_path):
     pdf = Path(pdf_path).absolute() if pdf_path else paper / "main.pdf"
     pdf = pdf.parent.resolve() / pdf.name
-    if (pdf.suffix.lower() != ".pdf" or pdf.is_symlink() or
+    if (pdf.suffix.lower() != ".pdf" or pdf.is_symlink() or latex._cache_path(pdf) or
             any(pdf.is_relative_to(ws / key) for key in _STORAGE)):
         raise ValueError("Invalid live PDF destination")
     return pdf

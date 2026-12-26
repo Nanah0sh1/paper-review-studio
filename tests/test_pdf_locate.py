@@ -101,7 +101,6 @@ Delta final example.
             self.assertEqual((hit["file"], hit["method"]), ("other.tex", "text_match"))
 
     def test_unsupported_switch_retry(self):
-        self.draft.joinpath("main.pdf").write_bytes(b"%PDF-Example")
         rejected = subprocess.CalledProcessError(1, "pdflatex", stderr="unknown option -synctex=1")
         commands = []
 
@@ -109,13 +108,16 @@ Delta final example.
             commands.append(tuple(args))
             if "-synctex=1" in args:
                 raise rejected
+            if "-draftmode" not in args:
+                (directory / "main.pdf").write_bytes(b"%PDF-Example")
             return "done"
 
         with patch.object(latex, "_run", side_effect=wrapper):
             self.assertEqual(latex.compile_pdf(self.draft, "main.tex")[1], "done")
-        self.assertEqual(len(commands), 4)
+        self.assertEqual(len(commands), 3)
         for i, command in enumerate(commands):
-            self.assertEqual("-synctex=1" in command, i == 0)
+            self.assertEqual("-draftmode" in command, i == 0)
+            self.assertEqual("-synctex=1" in command, i == 1)
             self.assertIn("-no-shell-escape", command)
             self.assertIn("-interaction=nonstopmode", command)
             self.assertIn("-halt-on-error", command)
@@ -186,8 +188,14 @@ Delta final example.
     @unittest.skipUnless(all(shutil.which(t) for t in ("pdflatex", "pdftotext", "synctex")), "TeX tools")
     def test_offline_reverse_sync(self):
         self.call("/api/pdf/rebuild", {})
+        self.sample.write_text(self.sample.read_text().replace("Alpha", "Amber"))
+        with patch.object(latex, "_run", wraps=latex._run) as run:
+            self.call("/api/pdf/rebuild", {})
+        run.assert_called_once()
+        self.assertIn("-synctex=1", run.call_args.args[0])
+        self.assertNotIn("-draftmode", run.call_args.args[0])
         self.assertFalse(list(self.draft.glob("*.synctex*")))
-        self.create({"sample.tex": self.change})
+        self.create({"sample.tex": self.change.replace("Alpha", "Amber")})
         result = self.call(self.key + "/preview", dict(mode="preview"))
         filename = result["pdf_url"].split("=")[1]
         preview = self.ws / "prs/pr-001/preview" / filename
@@ -203,7 +211,7 @@ Delta final example.
             # Measure actual PDF ink independently of SyncTeX and of the browser.
             xml = subprocess.check_output(["pdftotext", "-bbox", pdf, "-"])
             words = {n.text: n.attrib for n in ET.fromstring(xml).iter() if n.tag.endswith("}word")}
-            for word, line in (("Alpha", 1), ("Bravo", 5), ("Charlie", 9), ("Delta", 13)):
+            for word, line in (("Amber", 1), ("Bravo", 5), ("Charlie", 9), ("Delta", 13)):
                 pos = words[word]
                 x, y = [(float(pos[c+"Min"]) + float(pos[c+"Max"]))/2 for c in "xy"]
                 point = dict(options, page=1, x=x, y=y, quote=word)

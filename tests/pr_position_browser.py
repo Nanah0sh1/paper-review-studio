@@ -141,10 +141,17 @@ def check_links(page, url):
 
 
 def check_subset(page):
-    for index in (0, 1):
-        with page.expect_response(lambda r: "selected_files=" in r.url):
-            page.locator(f"#file-{index} input").uncheck()
+    with page.expect_response(lambda r: "selected_files=" in r.url):
+        page.locator("#file-0 input").uncheck()
+    # Open the tab before the server can confirm the cached selection.
+    held = []
+    page.route("**/pr-001?selected_files=*", held.append)
+    page.locator("#file-1 input").uncheck()
     click(page, "preview")
+    expect(page.locator("[data-do=build]")).to_be_disabled()
+    assert len(held) == 1
+    held[0].continue_()
+    page.unroute("**/pr-001?selected_files=*")
     page.locator(".sheet canvas[data-rendered]").first.wait_for()
     page.reload()
     selected(page, "preview")
@@ -153,6 +160,74 @@ def check_subset(page):
     click(page, "files")
     expect(page.locator("#file-0 input")).not_to_be_checked()
     expect(page.locator("#file-2 input")).to_be_checked()
+
+
+def check_pending_builds(page, base):
+    """Pause real requests to exercise tab changes without relying on compiler speed."""
+    files = {"first.md": "# Selected", "sample.tex": UPDATED}
+    route = page.request.post(base + "/api/prs", data=dict(title="Tab switches", files=files)).json()["url"]
+    api = base + "/api" + route
+    page.goto(base + route)
+    held = []
+    page.route(api + "/preview", held.append)
+
+    def start(mode):
+        with page.expect_request(api + "/preview"):
+            click(page, mode)
+        expect(page.locator("#build-result .notice.info")).to_be_visible()
+        assert held[-1].request.post_data_json["mode"] == mode
+
+    def finish(index):
+        with page.expect_response(api + "/preview") as response:
+            held[index].continue_()
+        assert response.value.ok
+        settle(page)
+        return response.value.json()
+
+    start("preview")
+    start("redline")
+    click(page, "preview")
+    expect(page.locator("[data-do=build]")).to_be_disabled()
+    click(page, "files")
+    preview = finish(0)
+    selected(page, "files")
+    click(page, "preview")
+    page.locator(".sheet canvas[data-rendered]").first.wait_for()
+    expect(page.locator(".pdf-actions a[download]")).to_have_attribute("href", preview["download_url"])
+    expect(page.locator("[data-do=build]")).to_be_enabled()
+    # A background redline finishing must not remount the preview.
+    viewer = page.locator("#sheets").element_handle()
+    finish(1)
+    assert viewer.evaluate("el=>el.isConnected")
+    selected(page, "preview")
+    before = move_to(page, "redline", None)
+    assert len(held) == 2
+
+    change = dict(expected_rev=1, files={"sample.tex": UPDATED + "\nUpdated again.\n"})
+    assert page.request.post(api + "/update", data=change).ok
+    with page.expect_request(api + "/preview"):
+        page.reload()
+    expect(page.locator("[data-do=build]")).to_be_disabled()
+    assert finish(2)["rev"] == 2
+    verify(page, "redline", None, before)
+    page.reload()
+    verify(page, "redline", None, before)
+    assert len(held) == 3
+
+    # A late full-selection response cannot replace a pending partial build.
+    start("preview")
+    click(page, "files")
+    page.locator("#file-0 input").uncheck()
+    start("preview")
+    assert held[4].request.post_data_json["selected_files"] == ["sample.tex"]
+    finish(3)
+    expect(page.locator("[data-do=build]")).to_be_disabled()
+    expect(page.locator("#sheets")).to_have_count(0)
+    partial = finish(4)
+    page.locator(".sheet canvas[data-rendered]").first.wait_for()
+    expect(page.locator(".pdf-actions a[download]")).to_have_attribute("href", partial["download_url"])
+    assert len(held) == 5
+    page.unroute(api + "/preview")
 
 
 def check_storage_denied(page, url):
@@ -187,6 +262,8 @@ def run(pw, base, route, width, height, scheme):
             try:
                 page = context.pages[0]
                 monitor(page, errors)
+                builds = []
+                page.on("request", lambda r: builds.append(r.url) if r.method == "POST" and r.url.endswith("/preview") else None)
                 # Watch the very first page label, before the canvases finish.
                 page.add_init_script("""
                     const watch = new MutationObserver(() => {
@@ -245,9 +322,13 @@ def run(pw, base, route, width, height, scheme):
                     selected(page, "rendered")
                     expect(page.locator("#file-0 .card-body")).to_be_visible()
                     check_subset(page)
+                    assert not builds, builds
+                    check_pending_builds(page, base)
                     page.goto(base + "/prs")
                     check_list(page)
                     check_storage_denied(page, base + route)
+                if mode:
+                    assert not builds, builds
             finally:
                 context.close()
                 assert not errors, errors

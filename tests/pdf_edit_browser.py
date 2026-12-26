@@ -126,7 +126,8 @@ def edit(page, mode, old, new, filename, lang, revision=None, selection=False):
         page.keyboard.press("Meta+Enter" if live else "Control+Enter")
     result = saved.value.json()
     assert result["ok"] and result["build" if live else "preview"]["ok"], result
-    expect(sheet).to_have_count(0)
+    # The live redline may still be compiling after the edit response.
+    expect(sheet).to_have_count(0, timeout=30000)
     if not live:
         assert result["pr"]["current_rev"] == revision
         expect(page.locator(".history li")).to_have_count(revision)
@@ -184,8 +185,7 @@ def verify(page, url, draft, lang, scheme, mobile):
     assert (draft.parent / "prs" / key / "base/other.tex").read_text() == OTHER
     assert tree(draft) == before
     page.locator("[data-do=redline]").click()
-    page.locator("[data-do=build]").click()
-    page.locator(".sheet canvas[data-rendered]").first.wait_for()
+    page.locator(".sheet canvas[data-rendered]").first.wait_for(timeout=30000)
     page.locator("[data-do=column]").click()
     edit(page, "redline", "23%", "27%", "sample.tex", lang, 4)
     assert tree(draft) == before

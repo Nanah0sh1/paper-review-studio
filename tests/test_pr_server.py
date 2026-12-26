@@ -357,6 +357,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual((rendered["start"], rendered["end"]), (block["start"], block["end"]))
         url = self.key + "/preview"
         args = dict(mode="preview", selected_files=[main.name])
+        self.call(url, dict(args, expected_rev=2), 409)
         result = self.call(url, args)
         self.assertNotIn("pdf_path", result)
         self.assertEqual(result["download_url"], result["pdf_url"] + "&download=1")

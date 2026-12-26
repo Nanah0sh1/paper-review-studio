@@ -583,6 +583,61 @@ class LatexTests(Fixture):
         self.put("extra.sty", "% changed asset\n")
         self.assertFalse(self.build("preview")["cached"])
 
+    def test_cache_storage_excluded_from_hashes_and_staging(self):
+        def fingerprints():
+            inputs = latex._sources(self.paper, "main.tex")[0]
+            return (pr._hash_sources(self.paper, self.ws, "main.tex", self.pdf),
+                    latex._fingerprint(self.paper, self.ws, "main.tex", inputs, inputs))
+
+        before = fingerprints()
+        for folder in ("build_cache/live", ".warm_preview", "sections/build_cache", "sections/.warm_other"):
+            self.put(folder + "/file.tex", "ignored")
+            self.put(folder + "/meta.json", "{}")
+            self.put(folder + "/file.bib", "ignored")
+            with self.assertRaises(ValueError):
+                self.create({folder + "/file.tex": "edit"})
+        self.assertEqual(fingerprints(), before)
+        staged = self.root / "staged"
+        staged.mkdir()
+        latex._stage_assets(staged, self.paper, self.ws, "main.tex", {}, {})
+        self.assertFalse(any(latex._cache_path(p.relative_to(staged)) for p in staged.rglob("*")))
+        self.assertIsNone(latex._bib_hash(staged))
+        self.assertFalse((staged / "sections").is_symlink())
+        shared = pr._hash_sources(self.paper, self.paper, "main.tex", self.pdf)
+        self.assertEqual(shared, before[0])
+
+    @unittest.skipUnless(shutil.which("latexdiff"), "Requires latexdiff")
+    def test_separate_warm_caches_across_proposal_revisions_and_version_redlines(self):
+        self.compile_live()
+        latex.snapshot_en_version(self.ws, self.paper)
+        self.create({self.first: self.changed})
+        before = tree(self.paper), tree(self.ws / "en_versions")
+        for revision in (1, 2):
+            if revision == 2:
+                pr.update_pr(self.ws, self.paper, self.key, {self.first: self.changed.replace("revised", "new")})
+            for mode in ("preview", "redline", "version"):
+                with self.subTest(mode=mode, revision=revision), patch.object(latex, "_run", wraps=latex._run) as run:
+                    if mode == "version":
+                        result = latex.build_redline_pdf(self.ws, self.paper, "en-v1", "live", force=True)
+                        self.assertTrue(result["ok"], result)
+                        cache = self.ws / "en_diffs/.warm_en-v1_to_live"
+                    else:
+                        result = self.build(mode)
+                        cache = self.folder / "preview" / (".warm_" + mode)
+                    self.assertFalse(result["cached"])
+                    self.assertFalse({"warm_hit", "passes", "bibtex_ran"} & result.keys())
+                    stats = json.loads((cache / "meta.json").read_text())
+                    commands = [c.args[0] for c in run.call_args_list if c.args[0][0] == "pdflatex"]
+                    self.assertEqual(stats["warm_hit"], revision == 2)
+                    self.assertEqual(len(commands), stats["passes"])
+                    if revision == 2:
+                        self.assertEqual(len(commands), 1)
+                    else:
+                        self.assertIn("-draftmode", commands[0])
+                    self.assertEqual(any("-synctex=1" in c for c in commands), mode == "preview")
+                    self.assertEqual(Path(result["pdf_path"]).with_suffix(".synctex.gz").exists(), mode == "preview")
+        self.assertEqual((tree(self.paper), tree(self.ws / "en_versions")), before)
+
     def test_real_redline_preserves_removed_citation_keys(self):
         if not shutil.which("latexdiff") or not shutil.which("bibtex"):
             self.skipTest("Requires latexdiff and bibtex")
@@ -614,7 +669,7 @@ class LatexTests(Fixture):
     def test_revision_change_during_preview_is_reported(self):
         self.create({self.first: self.changed})
 
-        def compile_stub(directory, main_tex):
+        def compile_stub(directory, main_tex, **kwargs):
             pr.update_pr(self.ws, self.paper, self.key, {self.first: "Another revision"})
             pdf = directory / "main.pdf"
             pdf.write_bytes(b"%PDF-placeholder")

@@ -718,7 +718,8 @@ def live_path(root, name, suffixes):
     if resolved != path or not resolved.is_relative_to(root) or not resolved.is_file():
         raise PermissionError("Source must be a regular, non-symlinked project file")
     workspace = Path(WORKSPACE).resolve()
-    if ((workspace != root and workspace.is_relative_to(root) and resolved.is_relative_to(workspace))
+    if (latex_diff._cache_path(relative)
+            or (workspace != root and workspace.is_relative_to(root) and resolved.is_relative_to(workspace))
             or any(resolved.is_relative_to((workspace / folder).resolve())
                    for folder in ("versions", "en_versions", "prs", "en_diffs", "live_synctex"))):
         raise PermissionError("Review storage is read-only")
@@ -7714,8 +7715,12 @@ function pdfPositionKeys() {
           'prs_pdf_pos:last:' + (red ? 'redline' : 'clean')];
 }
 
+let appliedPageHash = location.hash;
 const flushPdfPosition = trackReadingPosition(() => {
   if (!PDF_DOC || pageObserver?.root !== observerRoot()) return;
+  // A zoom scroll can arrive after the URL changes but before hashchange.
+  // Let the pending page link take precedence over that intermediate scroll.
+  if (pageHash.test(location.hash) && location.hash !== appliedPageHash) return;
   const line = pdfLine();
   const card = [...column.children].find(el => el.getBoundingClientRect().bottom > line)
     || column.lastElementChild;
@@ -7730,11 +7735,13 @@ const flushPdfPosition = trackReadingPosition(() => {
   const hash = '#p=' + page;
   if (location.hash !== hash && (!location.hash || pageHash.test(location.hash))) {
     history.replaceState(null, '', hash);
+    appliedPageHash = hash;
   }
 }, scrollport, window);
 
 function restorePdfPosition() {
-  const explicit = pageHash.exec(location.hash);
+  appliedPageHash = location.hash;
+  const explicit = pageHash.exec(appliedPageHash);
   const saved = pdfPositionKeys().map(readPosition).find(p => Number.isInteger(p?.page) && p.page > 0);
   const page = Math.max(1, Math.min(pages.length, explicit ? Number(explicit[1]) : saved?.page || 1));
   const same = saved?.page === page;
@@ -8658,7 +8665,7 @@ function markdown(text) {
 let detail, pr, files, selected, tab='files';
 let mode=audit.mode==='source'?'source':'rendered';
 let inline=['inline','sbs'].includes(audit.layout) ? audit.layout==='inline' : phone.matches;
-let previews, draft, anchors=[], current=-1, collapsed=new Set();
+let previews, checkingPreviews=false, draft, anchors=[], current=-1, collapsed=new Set();
 let editing=null;
 const outdated=new Set();
 const editable = f => active(pr) && f.action!=='delete' && f.conflict_status!=='historical';
@@ -8714,6 +8721,7 @@ async function loadDetail() {
 }
 function renderDetail(next) {
   restoringPosition=true;
+  checkingPreviews=false;
   detail=next; pr=next.pr; files=Object.values(next.files); previews=next.cached_previews;
   const paths=new Set(Array.isArray(audit.collapsed) ? audit.collapsed : []);
   collapsed=new Set(files.map(f=>f.path).filter(path=>paths.has(path)));
@@ -8775,26 +8783,35 @@ function checkbox(i) {
 function syncChecks() {
   all('[data-select]').forEach(el=>el.checked=selected.has(files[el.dataset.select].path));
   if ($('#selected')) $('#selected').innerHTML=selection();
-  $('#file-count').innerHTML=active(pr)?selection():label('readOnly');
+  if ($('#file-count')) $('#file-count').innerHTML=active(pr)?selection():label('readOnly');
 }
-app.onchange=e=>{
+app.onchange=async e=>{
   const index=e.target.dataset.select;
   if (index===undefined) return;
   if (editing?.busy) return syncChecks();
   const name=files[index].path;
   if (e.target.checked) selected.add(name); else selected.delete(name);
   syncChecks();
-  previews={};
+  // A fast tab switch must wait for the selected files' cache lookup.
+  // Each selection owns a fresh object so late replies cannot replace it.
+  const target=previews={};
+  checkingPreviews=detail.has_latex && active(pr) && !blocked();
   markPreviews();
-  const selectionKey=[...selected].sort().join('\n');
-  if (detail.has_latex && !blocked()) {
-    request(selectionQuery(selected)).then(d=>{
-      if (selectionKey===[...selected].sort().join('\n') && d.pr.current_rev===pr.current_rev) {
-        Object.assign(previews,d.cached_previews);
-        markPreviews();
-        if (tab!=='files' && previews[tab] && !$('#sheets canvas') && !building) pdfTab();
-      }
-    }).catch(err=>toast(errorView(err)));
+  if (tab!=='files') pdfTab();
+  if (!checkingPreviews) return;
+  try {
+    const d=await request(selectionQuery(selected));
+    if (target!==previews) return;
+    if (d.pr.current_rev!==pr.current_rev || !active(d.pr)) throw uiError('changed');
+    Object.assign(previews,d.cached_previews);
+    markPreviews();
+  } catch(err) {
+    if (target===previews) toast(errorView(err));
+  } finally {
+    if (target===previews) {
+      checkingPreviews=false;
+      if (tab!=='files') pdfTab();
+    }
   }
 };
 
@@ -9214,9 +9231,9 @@ function compose(anchor,existing) {
 let highlights;
 if (id) {
   const bubble=$('#sel-bubble');
-  const pdfEditable=()=>!building && !!previews?.[tab]?.pdf_url && tab!=='files' && active(pr);
+  const pdfEditable=()=>!!previews?.[tab]?.pdf_url && !building() && active(pr);
   highlights=pdfHighlights({root:app,api:api+'/highlights',notify:(key,args)=>toast(UI.html(key,args)),
-    enabled:()=>!building,edit:()=>pdfEditable() && editPdfText});
+    enabled:()=>!building(),edit:()=>pdfEditable() && editPdfText});
   const editPdfText=bindPdfEditing(app,{
     api, proposal:true,
     submit:async data=>{
@@ -9424,7 +9441,12 @@ UI.onChange(()=>{
   if (field && panel.open) loadFeedback(field.reviewNote).catch(err=>$('#panel-error').innerHTML=errorView(err));
 });
 
-let viewer=null, building=false;
+let viewer=null;
+// Keep completed attempts (including failures) until navigation. Only an
+// explicit button press can retry the same mode, revision and selection.
+const builds=new Map();
+const buildKey=kind=>JSON.stringify([kind,pr.current_rev,[...selected].sort()]);
+const building=()=>tab!=='files' && builds.get(buildKey(tab))?.pending;
 function stopViewer() {
   highlights?.stop();
   if (id) $('#sel-bubble').hidden=true;
@@ -9588,18 +9610,31 @@ async function showPDF(url) {
   } catch(err) { if (!stopped) port.innerHTML=label('renderFailed')+' '+esc(err.message); }
 }
 function pdfTab() {
+  if (tab!=='preview' && tab!=='redline') return;
   flushPosition();
+  // Keep lifecycle saves suspended through compilation and PDF.js layout.
+  // Only restore() for the mounted viewer resumes position tracking.
   restoringPosition=true;
   stopViewer();
-  const red=tab==='redline', r=previews[tab];
+  const red=tab==='redline', r=previews[tab], job=builds.get(buildKey(tab));
   const notice=label(red?'redlineNotice':'previewNotice');
-  const disabled=blocked()||building||!active(pr);
-  const action=building?'building':r?'rebuild':red?'buildRedline':'buildPreview';
+  const disabled=blocked()||checkingPreviews||job?.pending||!active(pr);
+  const action=job?.pending?'building':r?'rebuild':red?'buildRedline':'buildPreview';
   $('#review').innerHTML=`<div class="notice info">${notice} · ${selection()}</div>
     <div class="row gap">${btn('build',label(action),'class="primary" '+(disabled?'disabled':''))}
       ${blocked()?label('checkFiles'):!active(pr)?label('inactive'):''}
       <div id="telemetry" class="row"></div></div><div id="build-result" role="status"></div>`;
-  if (!r) return;
+  const output=$('#build-result');
+  if (job?.error) {
+    const err=job.error;
+    output.innerHTML=`<div class="notice bad gap">${label('buildFailed')} ${esc(err.message)}${logView(err.result||{})}</div>`;
+  }
+  if (!r) {
+    if (job?.pending) showBuilding();
+    else if (checkingPreviews) output.innerHTML=label('loading');
+    else if (!disabled && !job) build({auto:true});
+    return;
+  }
   remember({subset:selected.size<files.length ? {rev:pr.current_rev,paths:[...selected]} : null});
   const base=r.base_pages??'?', pages=r.pages??'?', delta=r.page_delta;
   const over=r.page_limit && r.pages>r.page_limit;
@@ -9609,7 +9644,7 @@ function pdfTab() {
     chip('overfull',r.overfull_count?'warn':'good',{count:r.overfull_count})+
     chip('undefined',r.undefined_refs||r.undefined_cites?'bad':'good',{refs:r.undefined_refs,cites:r.undefined_cites}))+
     (r.cached?chip('cached'):'');
-  $('#build-result').innerHTML=logView(r)+`<div class="row tools">
+  output.innerHTML+=logView(r)+`<div class="row tools">
     ${btn('fit',label('fit')+label('fitShort'),UI.attrs('title','pr.fit'))}
     ${btn('column',label('column')+label('columnShort'),UI.attrs('title','pr.column'))}
     ${btn('minus','−',UI.attrs('aria-label','pr.zoomOut'))+btn('plus','+',UI.attrs('aria-label','pr.zoomIn'))}
@@ -9624,24 +9659,29 @@ function pdfTab() {
     <div class="pdf-port" id="sheets">${label('loadingPDF')}</div>`;
   showPDF(r.pdf_url).catch(err=>toast(errorView(err)));
 }
-async function build() {
-  const mode=tab, names=[...selected].sort(), rev=pr.current_rev;
-  building=true;
+function showBuilding() {
   const button=$('[data-do=build]');
   button.disabled=true; UI.set(button,'pr.building');
-  let failure;
+  if (!previews[tab]) $('#build-result').innerHTML=`<div class="notice info gap">${label('buildingSandbox')}</div>`;
+}
+async function build({auto=false}={}) {
+  if (!['preview','redline'].includes(tab) || !active(pr) || blocked() || checkingPreviews || building()) return;
+  const mode=tab, key=buildKey(mode), rev=pr.current_rev;
+  if (auto && (previews[mode] || builds.has(key))) return;
+  const job={pending:true};
+  builds.set(key,job);
+  showBuilding();
   try {
-    const result=await request('/preview',{mode,force:!!previews[mode],selected_files:names});
-    if (result.rev===rev && pr.current_rev===rev && JSON.stringify(names)===JSON.stringify([...selected].sort())) {
-      previews[mode]=result;
-      outdated.delete(mode);
-      markPreviews();
-    } else toast(label('changed'));
-  } catch(err) { failure=err; }
-  finally { building=false; }
-  if (tab==='files') return;
-  pdfTab();
-  if (failure && tab===mode) $('#build-result').innerHTML=`<div class="notice bad gap">${label('buildFailed')} ${esc(failure.message)}${logView(failure.result||{})}</div>`;
+    const result=await request('/preview',{mode,expected_rev:rev,selected_files:[...selected].sort(),
+      force:!auto && !!previews[mode]});
+    if (key!==buildKey(mode) || !active(pr)) return;
+    if (result.rev!==rev) throw uiError('changed');
+    previews[mode]=result;
+    outdated.delete(mode);
+    markPreviews();
+  } catch(err) { job.error=err; }
+  finally { job.pending=false; }
+  if (tab===mode && key===buildKey(mode)) pdfTab();
 }
 
 document.addEventListener('click',async e=>{
@@ -9878,6 +9918,7 @@ def pr_action(pr_id, action, data, match):
             pr_engine._select(meta, data["selected_files"])
         result = pr_engine.build_pr_pdf(WORKSPACE, pr_root(), pr_id, mode=data["mode"],
                                         selected_files=data.get("selected_files"), force=data.get("force", False),
+                                        expected_rev=data.get("expected_rev"),
                                         main_tex=MAIN_TEX, pdf_path=PDF_PATH, page_limit=load_config().get("page_limit"))
         if not result["ok"]:
             result.setdefault("status", 422)

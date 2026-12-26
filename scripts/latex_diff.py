@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import errno
 import fcntl
+import gzip
 import hashlib
 import html
 import json
@@ -32,6 +34,7 @@ import sys
 import tempfile
 import threading
 import unicodedata
+import zlib
 from bisect import bisect_right
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -92,14 +95,18 @@ _BEGIN = re.compile(r"\\begin\s*\{document\}")
 
 
 def validate_main(name):
-    if Path(name).name != name or not name.endswith(".tex") or name.startswith("-"):
+    if Path(name).name != name or not name.endswith(".tex") or name.startswith("-") or _cache_path(Path(name)):
         raise ValueError("Expected a .tex filename inside --paper-dir")
     return name
 
 
+def _cache_path(path):
+    return any(p.casefold() == "build_cache" or p.casefold().startswith(".warm_") for p in path.parts)
+
+
 def _relative(name, extension):
     path = Path(name.strip())
-    if not path.name or path.is_absolute() or ".." in path.parts or "\\" in name:
+    if not path.name or path.is_absolute() or ".." in path.parts or "\\" in name or _cache_path(path):
         raise ValueError(f"Expected a local input path: {name!r}")
     return path.as_posix() + ("" if path.suffix == extension else extension)
 
@@ -107,9 +114,10 @@ def _relative(name, extension):
 def _chapters(root, main_tex, source):
     names = [_relative(m[1], ".tex") for m in _INPUT.finditer(_uncomment(source))]
     if not names:
-        names = sorted(p.relative_to(root).as_posix() for p in (root / "sections").glob("*.tex"))
+        names = sorted(p.relative_to(root).as_posix() for p in (root / "sections").glob("*.tex")
+                       if not _cache_path(p.relative_to(root)))
     if not names:
-        names = sorted(p.name for p in root.glob("*.tex") if p.name != main_tex)
+        names = sorted(p.name for p in root.glob("*.tex") if p.name != main_tex and not _cache_path(Path(p.name)))
     # A single-file paper still has a reviewable document body.
     return list(dict.fromkeys(names)) or [main_tex]
 
@@ -130,7 +138,8 @@ def _sources(root, main_tex):
 
     def read(name):
         path = root / name
-        if not path.resolve().is_relative_to(root):
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root) or _cache_path(resolved.relative_to(root)):
             raise ValueError(f"Source outside paper directory: {name}")
         files[name] = path.read_bytes()
         return files[name]
@@ -255,41 +264,40 @@ _BUILD_OUTPUTS = {".aux", ".log", ".blg", ".bbl", ".out", ".toc", ".fls", ".fdb_
 
 
 def _is_output(path):
-    return path.suffix.lower() in _BUILD_OUTPUTS or path.name.lower().endswith((".synctex.gz", ".run.xml"))
+    return (_cache_path(path) or path.suffix.lower() in _BUILD_OUTPUTS
+            or path.name.lower().endswith((".synctex.gz", ".run.xml")))
 
 
 def _assets(paper, workspace, main_tex):
-    """Share project resources, excluding build products and the review workspace."""
-    for path in sorted(paper.iterdir()):
-        if path.name.startswith(".") or path.resolve() == workspace:
-            continue
-        if workspace == paper and path.name in ("en_versions", "en_diffs", "live_synctex", "versions"):
-            continue
-        if path.name in ("main.pdf", Path(main_tex).with_suffix(".pdf").name):
-            continue
-        if path.suffix.lower() == ".tex" or _is_output(path):
-            continue
-        if path.is_file() or path.is_dir():
+    """Enumerate individual resources so no staged directory points into the live tree."""
+    storage = {"prs", "en_versions", "en_diffs", "live_synctex", "versions"}
+    excluded = {"main.pdf", Path(main_tex).with_suffix(".pdf").name}
+    for directory, dirs, names in os.walk(paper):
+        here = Path(directory)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not _cache_path(Path(d))
+                         and here / d != workspace and not (here == workspace and d in storage))
+        for name in sorted(names):
+            path = here / name
+            if name.startswith(".") or _is_output(Path(name)) or not path.is_file():
+                continue
+            if here == paper and (name in excluded or path.suffix.lower() == ".tex"):
+                continue
+            if path.is_symlink() and _cache_path(path.resolve()):
+                continue
             yield path
 
 
 def _fingerprint(paper, workspace, main_tex, base, target):
     digest = hashlib.sha256(json.dumps([main_tex, _hashes(base), _hashes(target)],
                                        sort_keys=True).encode())
-    nested_workspace = workspace != paper and workspace.is_relative_to(paper)
     for path in _assets(paper, workspace, main_tex):
-        for item in sorted(path.rglob("*")) if path.is_dir() else [path]:
-            if _is_output(item) or not item.is_file():
-                continue
-            if nested_workspace and item.resolve().is_relative_to(workspace):
-                continue
-            name = item.relative_to(paper).as_posix()
-            if name in base or name in target:
-                continue  # Frozen sources have already been hashed above.
-            digest.update(name.encode())
-            with item.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
+        name = path.relative_to(paper).as_posix()
+        if name in base or name in target:
+            continue  # Frozen sources have already been hashed above.
+        digest.update(name.encode())
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
     return digest.hexdigest()
 
 
@@ -327,27 +335,17 @@ def _stage_assets(tmp, paper, workspace, main_tex, base, target):
             dest = tmp / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             data = _bibliography(base.get(name, b""), target.get(name, b""))
-            live = paper / name
-            if live.is_file() and live.read_bytes() == data:
-                dest.symlink_to(live)
-            else:
-                dest.write_bytes(data)
-
-    def link(path):
-        # A previous build may have left a chapter .aux next to an included
-        # source. Linking that file would let TeX write back to the project.
-        if _is_output(path):
-            return
-        dest = tmp / path.relative_to(paper)
-        if not dest.exists():
-            dest.symlink_to(path, target_is_directory=path.is_dir())
-        elif dest.is_dir() and path.is_dir():
-            for child in path.iterdir():
-                link(child)
+            dest.write_bytes(data)
 
     for path in _assets(paper, workspace, main_tex):
-        if path.name != "redline.pdf":
-            link(path)
+        dest = tmp / path.relative_to(paper)
+        if dest.exists() or dest == tmp / "redline.pdf":
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if path.suffix.lower() == ".bib":
+            shutil.copyfile(path, dest)
+        else:
+            dest.symlink_to(path)
 
 
 def _run(args, directory):
@@ -357,29 +355,226 @@ def _run(args, directory):
                           capture_output=True, encoding="utf-8", errors="replace").stdout
 
 
-def compile_pdf(directory, main_tex):
-    """Build in a disposable directory. Invoke BibTeX only when requested by the document."""
-    job = Path(main_tex).stem
-    latex = ["pdflatex", "-no-shell-escape", "-file-line-error", "-halt-on-error",
-             "-interaction=nonstopmode", "-synctex=1", main_tex]
+_WARM_SUFFIXES = {".aux", ".bbl", ".out", ".toc", ".lof", ".lot"}
+_BIB_LINE = re.compile(rb"^\s*\\(?:citation|bibdata|bibstyle)\{")
+_RERUN = re.compile(
+    r"Rerun to get|(?:Label|Citation)\(s\) may have changed|There were undefined (?:references|citations)|"
+    r"(?:Reference|Citation) .*? undefined|Package .*? Warning:.*?\bRerun\b|multiply defined labels|"
+    r"No file .*?\.(?:aux|bbl|toc|out|lof|lot)\b", re.I)
+
+
+def _build_files(root):
+    """Only relative names discovered on disk. Never descend into a directory link."""
+    for here, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if not _cache_path(Path(d))]
+        folder = Path(here).relative_to(root)
+        for name in files:
+            yield folder / name
+
+
+def _bib_hash(directory):
+    digest = hashlib.sha256()
+    names = sorted(p.as_posix() for p in _build_files(directory) if p.suffix.lower() == ".bib")
+    for name in names:
+        digest.update(name.encode() + b"\0")
+        digest.update((directory / name).read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest() if names else None
+
+
+def _artifacts(root):
+    return {p: (root / p).read_bytes() for p in _build_files(root)
+            if p.suffix in _WARM_SUFFIXES and not (root / p).is_symlink() and (root / p).is_file()}
+
+
+def _bib_signature(files):
+    # Include order matters for styles that number references by first citation.
+    return [(p, line) for p in sorted(files) if p.suffix == ".aux"
+            for line in files[p].splitlines(keepends=True)
+            if _BIB_LINE.match(line) or line.startswith(b"\\@input{")]
+
+
+def _load_warm(cache, main_tex, job):
     try:
-        _run(latex, directory)
-    except subprocess.CalledProcessError as exc:
-        # Some wrappers reject optional engine switches. Never retry a TeX error.
-        diagnostics = f"{exc.stdout} {exc.stderr}"
-        if not re.search(r"(?i)(unknown|unrecognized|unsupported|invalid).*synctex", diagnostics):
+        meta = cache / "meta.json"
+        if meta.is_symlink() or not meta.is_file():
+            return None
+        info = _read_json(meta)
+        if (info["main_tex"], info["job"]) == (main_tex, job):
+            files = _artifacts(cache)
+            if Path(job + ".aux") in files:
+                return info, files
+    except (KeyError, TypeError, ValueError, OSError):
+        pass  # An incomplete cache is a miss.
+    return None
+
+
+def _write_artifacts(root, files):
+    for name, data in files.items():
+        dest = root / name
+        if dest.resolve() != dest or not dest.is_relative_to(root):
+            raise ValueError("Unsafe auxiliary path")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.unlink(missing_ok=True)
+        with dest.open("xb") as out:
+            out.write(data)
+
+
+def _save_warm(cache, files, info):
+    """Swap complete generations under the caller's build lock. A crash can only leave a miss."""
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache.parent, prefix=".warm_") as scratch:
+        new, old = Path(scratch) / "new", Path(scratch) / "old"
+        new.mkdir()
+        _write_artifacts(new, files)
+        (new / "meta.json").write_text(json.dumps(info), encoding="utf-8")
+        if cache.exists():
+            cache.rename(old)
+        try:
+            new.rename(cache)
+        except OSError:
+            if old.exists():
+                old.rename(cache)
             raise
-        latex.remove("-synctex=1")
-        _run(latex, directory)
-    aux = directory / f"{job}.aux"
-    if aux.exists() and b"\\bibdata{" in aux.read_bytes():
-        _run(["bibtex", job], directory)
-    _run(latex, directory)
-    log = _run(latex, directory)
+
+
+def _valid_synctex(path):
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with gzip.open(path, "rb") as stream:
+            if not stream.readline(128).startswith(b"SyncTeX Version:"):
+                return False
+            # Check the gzip trailer without holding a whole decompressed map in memory.
+            tail = b""
+            content = postamble = False
+            while chunk := stream.read(65536):
+                block = tail + chunk
+                content = content or b"\nContent:" in block
+                postamble = postamble or (content and b"\nPostamble:" in block)
+                tail = block[-16:]
+            return postamble
+    except (OSError, EOFError, zlib.error):
+        return False
+
+
+def compile_pdf(directory, main_tex, *, synctex=True, warm_cache=None, bib_hash=None):
+    """Compile isolated sources. Cache owners serialize builds with their publication lock."""
+    directory = Path(directory).resolve()
+    main_tex = os.fspath(main_tex)
+    job = Path(validate_main(main_tex)).stem
     pdf = directory / f"{job}.pdf"
-    with pdf.open("rb") as result:
-        if result.read(5) != b"%PDF-":
-            raise ValueError("pdflatex did not produce a PDF")
+    companion = directory / f"{job}.synctex.gz"
+    transcript = directory / f"{job}.log"
+    cache = Path(warm_cache).absolute() if warm_cache is not None else None
+    if cache is not None:
+        resolved = cache.resolve()
+        if cache.is_symlink() or directory.is_relative_to(resolved) or resolved.is_relative_to(directory):
+            raise ValueError("Unsafe build cache")
+        cache = resolved
+        if bib_hash is None:
+            bib_hash = _bib_hash(directory)
+    seed = _load_warm(cache, main_tex, job) if cache else None
+    stats = dict(main_tex=main_tex, job=job, bib_hash=bib_hash, passes=0, bibtex_ran=False, warm_hit=False)
+    disabled = set()
+
+    def tex(draft):
+        switch = "-draftmode" if draft else "-synctex=1" if synctex else None
+        args = ["pdflatex", "-no-shell-escape", "-file-line-error", "-halt-on-error",
+                "-interaction=nonstopmode"]
+        if not draft:
+            # A failed or empty pass must never reuse a previous pass's output.
+            pdf.unlink(missing_ok=True)
+            companion.unlink(missing_ok=True)
+        if switch and switch not in disabled:
+            args.append(switch)
+        stats["passes"] += 1
+        try:
+            log = _run([*args, main_tex], directory)
+        except subprocess.CalledProcessError as exc:
+            diagnostics = f"{exc.stdout}\n{exc.stderr}"
+            if switch not in args or not re.search(
+                    r"(?i)\b(?:unknown|unrecognized|unsupported|invalid)\s+"
+                    r"(?:(?:option|switch|argument|flag)\b[^\w\n]*|-+)"
+                    + switch.split("=")[0].lstrip("-") + r"\b", diagnostics):
+                raise
+            disabled.add(switch)
+            return tex(draft)
+        warnings = log
+        if transcript.is_file():
+            warnings += "\n" + transcript.read_text(errors="replace")
+        return _artifacts(directory), log, warnings
+
+    def build(warm):
+        meta, before = {}, {}
+        if warm:
+            meta, artifacts = warm
+            _write_artifacts(directory, artifacts)
+            before = _artifacts(directory)
+        pre_sig = _bib_signature(before)
+        files, log, warnings = tex(draft=not warm)
+        sig = _bib_signature(files)
+        has_bib = any(b"\\bibdata{" in line for _, line in sig)
+        bbl = Path(job + ".bbl")
+        bib_changed = not warm or meta.get("bib_hash") != bib_hash or sig != pre_sig
+        # The bbl is read, but never regenerated by pdfLaTeX. A damaged yet
+        # syntactically valid copy otherwise looks like a stable bibliography.
+        bbl_hash = meta.get("bbl_hash")
+        needs_bib = has_bib and (bib_changed or not files.get(bbl)
+                                 or (bbl_hash and hashlib.sha256(files[bbl]).hexdigest() != bbl_hash))
+        if needs_bib:
+            _run(["bibtex", job], directory)
+            stats["bibtex_ran"] = True
+            files, log, warnings = tex(draft=True)
+        elif not warm:
+            # The first pass always reports a missing main aux, even for plain prose.
+            first = warnings.replace(f"No file {job}.aux.", "")
+            if _RERUN.search(first) or any(b"\\newlabel{" in data or b"\\@writefile{" in data
+                                           for p, data in files.items() if p.suffix == ".aux"):
+                files, log, warnings = tex(draft=True)
+        elif not bib_changed and files == before and not _RERUN.search(warnings):
+            return files, log, True
+
+        # A warm prose/label pass already produced a PDF. Bound further work even
+        # for a permanently unresolved reference or a layout that oscillates.
+        for _ in range(3 if not warm or needs_bib else 2):
+            before = files
+            files, log, warnings = tex(draft=False)
+            if files == before and not _RERUN.search(warnings):
+                return files, log, not has_bib or bool(files.get(bbl))
+        return files, log, False
+
+    def checked(warm):
+        files, log, stable = build(warm)
+        with pdf.open("rb") as result:
+            if result.read(5) != b"%PDF-":
+                raise ValueError("pdflatex did not produce a PDF")
+        if synctex and not _valid_synctex(companion):
+            companion.unlink(missing_ok=True)
+            if warm and "-synctex=1" not in disabled:
+                raise ValueError("Invalid SyncTeX output")
+            stable = False
+        return files, log, stable
+
+    if seed:
+        inputs = set(_build_files(directory))
+        try:
+            files, log, stable = checked(seed)
+            stats["warm_hit"] = True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # Discard even package-specific outputs, without deleting staged figures.
+            (cache / "meta.json").unlink(missing_ok=True)
+            for name in _build_files(directory):
+                if name not in inputs or _is_output(name) or directory / name == pdf:
+                    (directory / name).unlink()
+            seed = None
+    if not seed:
+        files, log, stable = checked(None)
+    if cache and stable and Path(job + ".aux") in files:
+        bbl = files.get(Path(job + ".bbl"))
+        if bbl:
+            stats["bbl_hash"] = hashlib.sha256(bbl).hexdigest()
+        _save_warm(cache, files, stats)
     return pdf, log
 
 
@@ -401,8 +596,13 @@ def publish_synctex(built, dest, info):
 def rebuild_pdf(workspace, paper_dir, main_tex, pdf_path):
     """Publish a successful build atomically, with all intermediate files isolated."""
     paper = Path(paper_dir).resolve()
+    workspace = Path(workspace).resolve()
+    builds = workspace / "build_cache"
+    if builds.resolve() != builds:
+        raise ValueError("Unsafe build cache")
+    builds.mkdir(parents=True, exist_ok=True)
     files, _ = _sources(paper, main_tex)
-    with tempfile.TemporaryDirectory(dir=Path(pdf_path).parent, prefix=".review-build-") as scratch:
+    with _locked(builds), tempfile.TemporaryDirectory(dir=builds, prefix=".build-") as scratch:
         tmp = Path(scratch)
         for name, data in files.items():
             if name.endswith(".bib"):
@@ -410,13 +610,13 @@ def rebuild_pdf(workspace, paper_dir, main_tex, pdf_path):
             out = tmp / name
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(data)
-        _stage_assets(tmp, paper, Path(workspace).resolve(), main_tex, files, files)
-        pdf, log = compile_pdf(tmp, main_tex)
+        _stage_assets(tmp, paper, workspace, main_tex, files, files)
+        pdf, log = compile_pdf(tmp, main_tex, warm_cache=builds / "live")
         if _sources(paper, main_tex)[0] != files:
             raise ValueError("Sources changed during compilation. Retry the build.")
         # The CLI needs the companion basename only. Keep a single hash-checked
         # pair in the workspace, never overwrite an external developer's SyncTeX.
-        cache = Path(workspace).resolve() / "live_synctex"
+        cache = workspace / "live_synctex"
         if cache.resolve() != cache:
             raise ValueError("Unsafe SyncTeX cache")
         cache.mkdir(parents=True, exist_ok=True)
@@ -424,11 +624,19 @@ def rebuild_pdf(workspace, paper_dir, main_tex, pdf_path):
                     sources=_hashes(files))
         publish_synctex(pdf, cache / "live.pdf", info)
         _write_json(cache / "live.json", info)
-        pdf.replace(pdf_path)
+        try:
+            pdf.replace(pdf_path)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            with tempfile.TemporaryDirectory(dir=Path(pdf_path).parent) as stage:
+                copy = Path(stage) / pdf.name
+                shutil.copyfile(pdf, copy)
+                copy.replace(pdf_path)
     return log
 
 
-def _compile(tmp, paper, workspace, main_tex, base, target):
+def _compile(tmp, paper, workspace, main_tex, base, target, *, warm_cache=None):
     _stage_assets(tmp, paper, workspace, main_tex, base, target)
     for name, files in (("base.tex", base), ("target.tex", target)):
         (tmp / name).write_text(_flatten(files, main_tex), encoding="utf-8")
@@ -438,7 +646,7 @@ def _compile(tmp, paper, workspace, main_tex, base, target):
                  "--graphics-markup=none", "--append-textcmd=para", "--config",
                  "MINWORDSBLOCK=1", "base.tex", "target.tex"], tmp)
     (tmp / "redline.tex").write_text(diff, encoding="utf-8")
-    pdf, log = compile_pdf(tmp, "redline.tex")
+    pdf, log = compile_pdf(tmp, "redline.tex", synctex=False, warm_cache=warm_cache)
     unresolved = [line for line in log.splitlines() if re.search(
         r"^! |LaTeX Error:|There were undefined (?:references|citations)|"
         r"(?:Citation|Reference) .* undefined|multiply defined labels", line)]
@@ -463,6 +671,8 @@ def build_redline_pdf(workspace, paper_dir, base_v, target_v, force=False, main_
         b = get_en_version_dir(workspace, paper, target_v, main_tex)
         workspace = Path(workspace).resolve()
         cache = workspace / "en_diffs"
+        if cache.resolve() != cache:
+            raise ValueError("Unsafe comparison cache")
         cache.mkdir(parents=True, exist_ok=True)
         key = f"{base_v}_to_{target_v}"
         pdf, meta = cache / f"{key}.pdf", cache / f"{key}.meta.json"
@@ -482,7 +692,8 @@ def build_redline_pdf(workspace, paper_dir, base_v, target_v, force=False, main_
             # Same filesystem for atomic rename, including when /tmp is on a different volume.
             with tempfile.TemporaryDirectory(dir=cache, prefix=".build-") as scratch:
                 tmp = Path(scratch)
-                pages = _compile(tmp, paper, workspace, main_tex, base, target)
+                pages = _compile(tmp, paper, workspace, main_tex, base, target,
+                                 warm_cache=cache / f".warm_{key}")
                 current = _fingerprint(paper, workspace, main_tex,
                                        _sources(a, main_tex)[0], _sources(b, main_tex)[0])
                 if current != fingerprint:

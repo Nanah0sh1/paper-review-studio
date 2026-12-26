@@ -295,8 +295,11 @@ def verify(page, url, draft, mobile, scheme):
     expect(loc("#file-1 .line.add")).to_have_count(2)
     expect(loc(".file-link").nth(1).locator(".stat .good")).to_have_text("+2")
     expect(loc("[data-do=redline].outdated")).to_have_count(1)
-    action("redline")
-    expect(loc("#sheets")).to_have_count(0)
+    with page.expect_response(lambda r: r.url.endswith("/preview")) as built:
+        action("redline")
+    assert built.value.json()["rev"] == 3
+    loc("#sheets canvas[data-rendered]").first.wait_for()
+    expect(loc("[data-do=redline].outdated")).to_have_count(0)
     action("files")
     action("rendered")
     trigger = loc("#file-0 .block").last.locator(".edit-trigger")

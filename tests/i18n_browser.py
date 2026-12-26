@@ -110,8 +110,6 @@ def matrix(browser, url, width, height, scheme, lang):
         other = "zh" if lang == "en" else "en"
         for mode in ("preview", "redline"):
             page.locator(f"[data-do={mode}]").click()
-            if not page.locator("#sheets").count():
-                page.locator("[data-do=build]").click()
             page.locator("#sheets canvas[data-rendered]").first.wait_for(timeout=30000)
             check(page, "/prs/pr-001", lang, mobile, scheme)
             check_pdf_download(page, mode, lang, mobile)

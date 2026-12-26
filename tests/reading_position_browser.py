@@ -79,6 +79,8 @@ def check_pdf(page, url):
     page.evaluate("location.hash = 'page=6'")
     page.wait_for_selector('.pdf-page-card[data-page="6"] [data-rendered] canvas')
     assert abs(page.locator('.pdf-page-card[data-page="6"]').bounding_box()["y"] - line) < 2
+    # Exercise an immediate scroll save outside the previous page's debounce.
+    settle(page)
     page.evaluate("setZoom('fit'); location.hash = 'p=999'")
     page.wait_for_selector('.pdf-page-card[data-page="8"] [data-rendered] canvas')
     page.wait_for_timeout(250)
