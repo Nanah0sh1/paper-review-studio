@@ -1,6 +1,6 @@
 # Paper Review Studio
 
-[简体中文](./README.md) | **English**
+[简体中文](./README.md) | **English** [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](./LICENSE)
 
 Paper Review Studio is a local workspace for reviewing academic papers with AI agents. Compare Markdown and LaTeX drafts word by word, annotate PDFs and review proposed edits before they reach the manuscript.
 
@@ -209,4 +209,4 @@ Run the parser, cache and editing tests with `python3 -m unittest discover -s te
 - Visual design tokens inspired by [ToneNote / Tone UI](https://github.com/realchendahuang/tonenote) (Radix Sand palette & restraint-first typography).
 - Math rendering powered by bundled [KaTeX](https://katex.org/) (MIT License).
 - PDF rendering uses [PDF.js 4.10.38](https://github.com/mozilla/pdf.js) ([Apache-2.0](./assets/pdfjs/LICENSE)). The bundled [CMaps](./assets/pdfjs/cmaps/LICENSE) and [standard fonts](./assets/pdfjs/standard_fonts/) include their own license notices.
-- Paper Review Studio is released under the [MIT License](./LICENSE).
+- Paper Review Studio is released under the [MIT + No Capture License (MITNC-1.1)](./LICENSE) (`LicenseRef-MITNC-1.1`, source-available license, not OSI Open Source).

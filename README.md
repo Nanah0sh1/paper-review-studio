@@ -1,6 +1,6 @@
 # Paper Review Studio
 
-**简体中文** | [English](./README.en.md)
+**简体中文** | [English](./README.en.md) [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](./LICENSE)
 
 Paper Review Studio 是一个本地论文审阅工作台。和智能体一起改稿时，你可以逐词对照 Markdown 和 LaTeX 稿件，在 PDF 上做批注，也可以先审阅改稿提案，再决定哪些改动写入原稿。
 
@@ -268,4 +268,4 @@ uv run --with playwright tests/pdf_panning_browser.py
 - 视觉设计令牌受 [ToneNote / Tone UI](https://github.com/realchendahuang/tonenote) 启发（Radix Sand 配色与克制排版体系）。
 - 公式渲染由离线打包的 [KaTeX](https://katex.org/)（MIT License）驱动。
 - PDF 渲染采用离线打包的 [PDF.js 4.10.38](https://github.com/mozilla/pdf.js)（[Apache-2.0](./assets/pdfjs/LICENSE)），内含 [CMaps](./assets/pdfjs/cmaps/LICENSE) 与 [标准字体](./assets/pdfjs/standard_fonts/) 及其各自许可声明。
-- Paper Review Studio 基于 [MIT License](./LICENSE) 开源发布。
+- Paper Review Studio 基于 [MIT + No Capture License (MITNC-1.1)](./LICENSE)（`LicenseRef-MITNC-1.1`，源码可用协议，非 OSI 开源协议）发布。
