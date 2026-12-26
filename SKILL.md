@@ -98,6 +98,10 @@ python3 scripts/latex_diff.py redline --workspace <workspace> --base en-v1 --tar
 
 ### Manual editing during review
 
+- Select text in `/pdf` or a PR PDF and click **Highlight**. **Highlights N** lets you jump, remove or copy remaining marks as unchanged passages move across pages, with automatic clearing of edited text confined to the current clean PDF and full PR preview.
+
+- Double-click text in `/pdf` or an active PR’s Preview or Redline PDF, or select text and tap **Edit** on mobile. The Visual editor uses SyncTeX first and text matching for redlines or missing maps. **⌘/Ctrl+Enter** saves and rebuilds in place. Live edits sync the latest snapshot. PR edits stay in the sandbox and can add an untouched section to the revision.
+
 - On `/en` and active PRs, eligible LaTeX paragraphs default to **Visual**. Type ordinary text such as `15%` directly. Double-click a locked citation, reference, math or macro chip to select its source in **Source**. The editor remembers the mode and uses source for complex blocks and whole files.
 
 - On `/` or `/en`, double-click paragraph text to edit in place or tap **Edit**. Drag to annotate. Use the chapter or section header for a full source file. **⌘/Ctrl+Enter** saves to the live draft and **Esc** cancels. When starting from a snapshot, check the comparison hint. If a block moved or changed and cannot be matched uniquely, locate it in the full live file.

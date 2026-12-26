@@ -718,8 +718,10 @@ def live_path(root, name, suffixes):
     if resolved != path or not resolved.is_relative_to(root) or not resolved.is_file():
         raise PermissionError("Source must be a regular, non-symlinked project file")
     workspace = Path(WORKSPACE).resolve()
-    if any(resolved.is_relative_to((workspace / folder).resolve()) for folder in ("versions", "en_versions")):
-        raise PermissionError("Snapshots are read-only")
+    if ((workspace != root and workspace.is_relative_to(root) and resolved.is_relative_to(workspace))
+            or any(resolved.is_relative_to((workspace / folder).resolve())
+                   for folder in ("versions", "en_versions", "prs", "en_diffs", "live_synctex"))):
+        raise PermissionError("Review storage is read-only")
     return resolved
 
 
@@ -756,6 +758,12 @@ def find_source(key, ident):
         raise ValueError(f"Missing {key}")
     files = source_files(key)
     matches = [(uid, name, path) for uid, (name, path) in files.items() if ident in (uid, name)]
+    if not matches and key == "section" and editable_main():
+        # PDF pages can also contain the entry body or nested inputs which do
+        # not have their own navigation card. Keep the manuscript allowlist.
+        for name in latex_diff._sources(PAPER_DIR, MAIN_TEX)[0]:
+            if name.endswith(".tex") and ident == latex_diff.section_id(name):
+                matches.append((ident, name, live_path(PAPER_DIR, name, (".tex",))))
     if len(matches) != 1:
         raise FileNotFoundError("Unknown or unavailable live source")
     return matches[0]
@@ -905,7 +913,9 @@ def save_source(key, payload, expected):
 
         try:
             data = current()
-            if expected != etag(data):
+            version = payload.get("pdf_version", "live")
+            if (expected != etag(data) or (key == "section" and version != "live"
+                    and (not directory or version != directory.name))):
                 raise SourceConflict
             updated, span = patch_source(key, name, path, data, payload)
 
@@ -1141,6 +1151,19 @@ def redline_report(base, target, force=False):
     return latex_diff.build_redline_pdf(WORKSPACE, PAPER_DIR, base, target, force, MAIN_TEX)
 
 
+def highlight_revision(path, version):
+    """Only a clean live PDF or its synchronized latest copy can retire marks."""
+    if not path or not path.is_file():
+        return None
+    if version != "live":
+        with latest_snapshot("section") as (latest, _):
+            if (not latest or latest.name != version or not PDF_PATH.is_file()
+                    or path.read_bytes() != PDF_PATH.read_bytes()):
+                return None
+    stat = path.stat()
+    return f"{version}:{stat.st_mtime_ns}:{stat.st_size}"
+
+
 def selected_pdf(query):
     """Resolve the same validated revision for metadata, inline reads and downloads."""
     mode = query.get("mode", ["clean"])[0]
@@ -1160,6 +1183,89 @@ def selected_pdf(query):
     report = redline_report(base, target)
     path = Path(report["pdf_path"]) if report["ok"] else None
     return path, f"{download_slug()}_{base}_to_{target}_redline.pdf", dict(report, mode=mode)
+
+
+def live_sync_pair(path, files):
+    """Only use a map for the actual displayed PDF and current manuscript."""
+    cache = Path(WORKSPACE).resolve() / "live_synctex"
+    try:
+        if not path.is_file():
+            return None, None
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        meta = cache / "live.json"
+        if meta.resolve() == meta and meta.is_file():
+            info = latex_diff._read_json(meta)
+            if info.get("pdf_sha256") == digest:
+                if info.get("sources") == latex_diff._hashes(files):
+                    return cache / "live.pdf", info
+                return None, None
+        # An external build has no studio metadata. Reject older companions
+        # and any source written after the PDF.
+        companion = PDF_PATH.with_suffix(".synctex.gz")
+        if (companion.is_file() and PDF_PATH.is_file()
+                and (path == PDF_PATH or hashlib.sha256(PDF_PATH.read_bytes()).hexdigest() == digest)
+                and companion.stat().st_mtime >= PDF_PATH.stat().st_mtime - 2
+                and all((PAPER_DIR / n).stat().st_mtime <= PDF_PATH.stat().st_mtime for n in files)):
+            return PDF_PATH, {}
+    except (OSError, ValueError, AttributeError, RuntimeError):
+        pass
+    return None, None
+
+
+def pdf_location(data, pr_id=None):
+    def unavailable(reason):
+        lang = "zh" if data.get("lang") == "zh" else "en"
+        message = ui_i18n.translate(lang, "pdfEdit." + reason)
+        return dict(ok=False, reason=reason, message=message)
+
+    if not editable_main() or (not pr_id and not can_rebuild()):
+        return unavailable("no_source")
+    mode = data.get("mode", "clean")
+    if mode not in (("preview", "redline") if pr_id else ("clean", "redline")):
+        raise ValueError("Invalid PDF mode")
+    page, x, y = (data.get(k) for k in ("page", "x", "y"))
+    if (type(page) is not int or not 1 <= page <= 1000000
+            or any(type(n) not in (int, float) or not 0 <= n <= 1000000 for n in (x, y))):
+        raise ValueError("Invalid PDF coordinates")
+    point = dict(page=page, x=x, y=y)
+    for key in ("quote", "context", "section", "word"):
+        value = data.get(key, "")
+        if not isinstance(value, str):
+            raise ValueError("Expected PDF text")
+        point[key] = value[:512]
+    if pr_id:
+        filename = data.get("file")
+        if filename is not None and (not isinstance(filename, str) or not PR_PDF.fullmatch(filename)
+                                     or not filename.startswith(mode + "_")):
+            raise ValueError("Invalid preview filename")
+        hit = pr_engine.locate_pr(WORKSPACE, PAPER_DIR, pr_id, MAIN_TEX, PDF_PATH, mode, filename, point)
+        return unavailable(hit) if isinstance(hit, str) else dict(hit, ok=True)
+
+    version = data.get("ver" if mode == "clean" else "target", "live")
+    with latest_snapshot("section") as (directory, _):
+        latest = directory.name if directory else None
+        if version != "live" and (not latest or version != latest):
+            return unavailable("readonly")
+        path = PDF_PATH if version == "live" else directory / "main.pdf"
+        try:
+            files = latex_diff._sources(PAPER_DIR, MAIN_TEX)[0]
+        except (ValueError, OSError):
+            return unavailable("no_source")
+        sources = {}
+        for name, raw in files.items():
+            if name.endswith(".tex"):
+                try:
+                    live_path(PAPER_DIR, name, (".tex",))
+                except (OSError, ValueError, RuntimeError):
+                    continue
+                sources[name] = raw.decode()
+        pdf, info = live_sync_pair(path, files) if mode == "clean" else (None, None)
+    hit = latex_diff.locate_pdf_source(PAPER_DIR, MAIN_TEX, sources, pdf=pdf, info=info, **point)
+    if not hit:
+        return unavailable("not_found")
+    if not writable(PAPER_DIR / hit["file"]):
+        return unavailable("readonly")
+    return dict(hit, ok=True, section=hit["section_id"], latest=latest, etag=etag(files[hit["file"]]))
 
 
 def rebuild_live_pdf():
@@ -1855,9 +1961,9 @@ dialog.edit-panel textarea { min-height:42vh; max-height:59vh; }
 .edit-inplace .edit-foot .edit-note { flex:1 1 86px; min-width:0; width:86px;
   margin:0; padding:3px 6px; min-height:28px; font-size:12px; background:transparent; }
 .tex-mode { display:inline-flex; gap:2px; padding:2px; border-radius:8px; background:var(--tone-bg-subtle); }
-.edit-inplace .tex-mode button { font:500 12px/1.4 var(--tone-font-sans); border:0; min-height:24px;
+:is(.pdf-editor,.edit-inplace) .tex-mode button { font:500 12px/1.4 var(--tone-font-sans); border:0; min-height:24px;
   background:transparent; color:var(--tone-ink-muted); padding:3px 7px; cursor:pointer; }
-.edit-inplace .tex-mode button[aria-pressed=true] { background:var(--tone-bg-surface); color:var(--tone-ink);
+:is(.pdf-editor,.edit-inplace) .tex-mode button[aria-pressed=true] { background:var(--tone-bg-surface); color:var(--tone-ink);
   box-shadow:0 1px 3px #0002; }
 .source-mode { padding:2px 6px; font:12px/1.5 var(--tone-font-sans); color:var(--tone-ink-muted);
   background:var(--tone-bg-subtle); border-radius:6px; }
@@ -1887,7 +1993,7 @@ dialog.edit-panel textarea { min-height:42vh; max-height:59vh; }
   .edit-inplace .edit-foot :is(button,.edit-note) { min-height:44px; }
   .edit-inplace .edit-foot button { flex:auto; }
   .edit-inplace .edit-foot .edit-note { min-height:44px; font-size:16px; flex-basis:104px; }
-  .edit-inplace .tex-mode button { min-height:44px; }
+  :is(.pdf-editor,.edit-inplace) .tex-mode button { min-height:44px; }
   .tex-visual { font-size:16px !important; }
   .edit-inplace .edit-foot kbd { display:none; }
   .content-well .sbs-row .sbs-cell.is-editing-inplace:has(.edit-trigger) { padding-bottom:0; }
@@ -2136,7 +2242,8 @@ function initTexEditor(panel, input, block, file, at) {
   visual.style.removeProperty('height');
   visual.hidden = true;
   input.before(visual);
-  const refs = new Map([...panel.parentElement.querySelectorAll('.ref[title]')].map(el=>[el.title,el.textContent]));
+  const refs = new Map(block?.refs ? Object.entries(block.refs) :
+    [...panel.parentElement.querySelectorAll('.ref[title]')].map(el=>[el.title,el.textContent]));
   const originals = new WeakMap();
   const pref = 'prs_tex_edit_mode';
   function select(richMode, remember) {
@@ -2264,6 +2371,21 @@ function lockVisual(panel, busy) {
 
 
 EDIT_SURFACES = TEX_MODEL + TEX_VISUAL + r"""
+// Only one editor and one outstanding save per page.
+let saveWorker;
+function postEdit(payload, revision, isLatex) {
+  return new Promise((resolve, reject) => {
+    saveWorker ||= new Worker('/assets/edit-worker.js');
+    saveWorker.onmessage = ({data}) => data.error ? reject(new Error(data.error)) : resolve(data);
+    saveWorker.onerror = () => {
+      saveWorker.terminate();
+      saveWorker = null;
+      reject(Object.assign(new Error(UI.t('edit.workerFailure')), {key:'edit.workerFailure'}));
+    };
+    saveWorker.postMessage({isLatex, revision, payload});
+  });
+}
+
 // Read the browser's word selection before focus or a source fetch can change it.
 function editHit(body) {
   const selection = getSelection();
@@ -2434,21 +2556,6 @@ EDIT_CLIENT = r"""
     }
   }
   restore();
-
-  // Only one editor and one outstanding save per page.
-  let saveWorker;
-  function postEdit(payload, revision) {
-    return new Promise((resolve, reject) => {
-      saveWorker ||= new Worker('/assets/edit-worker.js');
-      saveWorker.onmessage = ({data}) => data.error ? reject(new Error(data.error)) : resolve(data);
-      saveWorker.onerror = () => {
-        saveWorker.terminate();
-        saveWorker = null;
-        reject(Object.assign(new Error(UI.t('edit.workerFailure')), {key:'edit.workerFailure'}));
-      };
-      saveWorker.postMessage({isLatex, revision, payload});
-    });
-  }
 
   function available(switchTo) {
     switchBlock(editor, switchTo);
@@ -2626,7 +2733,7 @@ EDIT_CLIENT = r"""
                                           expected_block_text:block.raw});
       if (block && !isLatex) Object.assign(payload, {start_line:block.start_line, end_line:block.end_line});
       try {
-        const {status, result} = await postEdit(payload, revision);
+        const {status, result} = await postEdit(payload, revision, isLatex);
         if (status === 412 || status === 409) {
           state.dirty = true;
           if (result.content != null) {
@@ -5129,6 +5236,34 @@ mobileControls(false, {json.dumps(not latex and has_source())});
 
 
 PDF_LAYER_STYLE = """
+dialog.edit-panel.pdf-editor {
+  position:fixed; inset:auto 0 20px; margin:0 auto; width:min(800px,94vw); padding:18px;
+  max-height:80dvh; overflow:auto; overscroll-behavior:contain; box-shadow:0 10px 44px #0003;
+  border:1px solid var(--tone-border-strong); background:var(--tone-bg-surface);
+  --tone-bg-subtle:var(--soft,var(--tone-bg)); --tone-border-control:var(--tone-border-strong);
+  --tone-danger-ink:var(--red,var(--tone-danger)); }
+dialog.pdf-editor::backdrop { background:#10101629; backdrop-filter:none; }
+.pdf-editor .edit-file { font:12px/1.6 var(--tone-font-mono); margin-right:auto; }
+.pdf-editor .tex-visual { padding:14px; font:17px/1.65 Georgia,serif; min-height:104px; max-height:36dvh; overflow:auto; }
+.pdf-editor .edit-body:focus-within { border-color:var(--tone-accent); }
+.pdf-editor .edit-body:has(.tex-visual:not([hidden])) .edit-mirror { display:none; }
+dialog.pdf-editor textarea { min-height:120px; max-height:36dvh; }
+.pdf-editor .edit-head { margin-bottom:6px; }
+.pdf-editor .edit-foot { justify-content:flex-end; }
+.pdf-editor .edit-method { border-radius:8px; padding:2px 7px; color:var(--green,var(--tone-success));
+  background:var(--tone-bg-subtle); font-weight:600; font-size:12px; }
+.pdf-editor .full-source { margin-right:auto; }
+.pdf-editor .full-source pre { padding:12px; }
+#sel-bubble .pdf-edit-selection { white-space:nowrap; }
+@media (pointer:coarse), (max-width:720px) {
+  #sel-bubble button.pdf-edit-selection:not([hidden]) { display:block; min-height:38px; white-space:nowrap; padding:0 5px; }
+  dialog.edit-panel.pdf-editor { width:100%; max-width:100%; bottom:0; padding:12px 12px calc(12px + env(safe-area-inset-bottom));
+    border-radius:16px 16px 0 0; max-height:85dvh; }
+  .pdf-editor .edit-foot button { min-height:44px; white-space:normal; height:auto; }
+  .pdf-editor input, dialog.pdf-editor textarea { font-size:16px; }
+  .pdf-editor .edit-file { flex-basis:100%; }
+}
+
 /* PDF.js 4.10.38 textLayer rules only. Keep the full viewer stylesheet's
    document, dialog and form defaults out of the Tone UI (Mozilla, Apache 2.0). */
 .hiddenCanvasElement { display: none; }
@@ -5154,11 +5289,709 @@ PDF_LAYER_STYLE = """
 .textLayer[data-main-rotation="270"] { transform: rotate(270deg) translateX(-100%); }
 .textLayer ::selection { color: transparent; background: rgba(0, 112, 204, 0.28); }
 .textLayer br::selection { background: transparent; }
+
+/* Marks are measured in CSS pixels after PDF.js and run-width corrections.
+   Their layer sits between the bitmap and native selection. */
+.hl-layer { position:absolute; inset:0; z-index:1; pointer-events:none; mix-blend-mode:multiply; }
+.hl-rect { position:absolute; pointer-events:none; border-radius:2px; background:rgba(255,224,58,.44); }
+[data-tone-mode=dark] .hl-rect { background:rgba(255,221,40,.5); }
+@keyframes hl-pulse { 30% { box-shadow:0 0 0 4px #ffcc3280, 0 0 14px #ffc400; } }
+@media (prefers-reduced-motion:no-preference) { .hl-pulse { animation:hl-pulse .75s ease-out 2; } }
+#hl-pill, .hl-menu button, .hl-mini button {
+  border:1px solid var(--tone-border-strong); color:inherit; background:transparent;
+  border-radius:9px; padding:5px 10px; font:500 13px/1.4 var(--tone-font-sans); cursor:pointer;
+}
+#hl-pill { white-space:nowrap; border-radius:100px; color:var(--tone-ink-muted); font-size:12px; }
+#hl-pill.has-marks, #sel-bubble button.hl-add {
+  color:#624300; border-color:#e6c052; background:#ffed98; border-radius:100px;
+}
+#sel-bubble button.hl-add { padding:4px 10px; font-weight:600; white-space:nowrap; }
+#hl-pill:hover, #sel-bubble button.hl-add:hover { background:#ffdf5c; color:#523600; }
+.hl-menu,.hl-mini,#sel-bubble.pr-selection {
+  position:fixed; z-index:62; display:flex; align-items:center; gap:6px;
+  padding:6px; color:var(--tone-ink); background:var(--tone-bg-surface);
+  border:1px solid var(--tone-border-strong); border-radius:14px; box-shadow:0 6px 28px #0002;
+}
+.hl-menu { display:grid; grid-template-columns:1fr 1fr; width:min(344px,100vw - 16px); padding:10px; }
+.hl-list { grid-column:1/-1; max-height:min(40dvh,350px); overflow:auto; overscroll-behavior:contain;
+  padding:5px 0; color:var(--tone-ink-muted); text-align:center; }
+.hl-list > div { display:flex; align-items:center; }
+.hl-list button { border-color:transparent; }
+.hl-list .hl-jump { flex:1; text-align:left; min-width:0; text-overflow:ellipsis; overflow:hidden;
+  white-space:nowrap; color:var(--tone-ink); }
+.hl-list .hl-remove { font-size:17px; }
+.hl-menu button:hover, .hl-mini button:hover { background:color-mix(in srgb,currentColor 9%,transparent); }
+.hl-menu button:disabled { cursor:default; opacity:.55; }
+.hl-menu .hl-copy { background:#ffed98; color:#624300; }
+.hl-menu .hl-copy:hover { background:#ffdf5c; }
+#sel-bubble.pr-selection button { border:0; font-size:13px; }
+@media (pointer:coarse), (max-width:720px) {
+  #sel-bubble.pr-selection.pdf-selection {
+    bottom:calc(14px + env(safe-area-inset-bottom)); left:50% !important; transform:translateX(-50%);
+    top:auto !important; display:grid; grid-template-columns:1fr 1fr 1fr; width:min(360px,100vw - 24px);
+    border-radius:26px;
+  }
+  #sel-bubble button.hl-add, .hl-menu button, .hl-mini button { min-height:38px; }
+  #sel-bubble:has(.hl-add) { gap:5px; font-size:13px; }
+  #sel-bubble:has(.hl-add) .sel-action { padding-inline:9px; gap:3px; }
+}
+@media (max-width:720px) {
+  body header.topbar:has(#hl-pill) { padding:5px 6px; gap:3px; grid-template-columns:36px 1fr auto 36px; }
+  body header.topbar:has(#hl-pill) :is(#mode-clean,#mode-redline) { font-size:12px; padding-inline:6px; }
+  body header.topbar:has(#hl-pill) .tone-btn:has(#total-cnt) { font-size:12px; padding-inline:7px; }
+  body header.topbar #hl-pill { padding:4px 7px; font-size:11.5px; }
+  #build-result .tools { flex-wrap:nowrap; gap:3px; height:52px; }
+  #build-result .tools #hl-pill { padding-inline:6px; font-size:11.5px; flex:auto; }
+  #build-result .tools :is(button,a) { flex:none; padding:4px; min-width:32px; text-align:center; }
+  #build-result .tools button[data-do] { flex:1; white-space:nowrap; }
+  #build-result .tools :is([data-do=fit],[data-do=column]) span:first-child,
+  #build-result .tools a[download] span { display:none; }
+  #build-result .tools a[download] svg { display:block; }
+  #build-result .pdf-actions { flex:0 auto; flex-wrap:nowrap; gap:3px; }
+  #build-result .pdf-actions a { font-size:12px; justify-content:center; }
+  #build-result #page { font-size:0; line-height:0; }
+  #build-result #page::before { content:attr(data-position); white-space:pre; display:block;
+    text-align:center; font:500 11px/1.3 var(--tone-font-sans); font-variant-numeric:tabular-nums; }
+}
+@media (min-width:721px) {
+  #build-result .tools :is([data-do=fit],[data-do=column]) span:nth-child(2),
+  #build-result .tools a[download] svg { display:none; }
+}
+@media (max-width:360px) {
+  #build-result #page { display:none; }
+  body header.topbar:has(#hl-pill) .tone-btn:has(#total-cnt) span:first-child { display:none; }
+}
+
 .page-error { position:absolute; z-index:4; top:20px; left:20px; color:#a11; background:#fff; }
 """
 
 
-PDF_LAYER_CLIENT = r"""
+PDF_ANCHOR_CLIENT = r"""
+// PDF.js uses UTF-16 offsets for DOM ranges. Keep a raw document coordinate
+// for every normalized code unit, including each part of an expanded ligature.
+const pdfAnchors = (() => {
+  const replacements = {'\ufb00':'ff','\ufb01':'fi','\ufb02':'fl','\ufb03':'ffi','\ufb04':'ffl',
+    '\u2018':"'",'\u2019':"'",'\u201c':'"','\u201d':'"'};
+  function normalize(raw) {
+    const offsets = [];
+    let text = '';
+    const plain = raw.replace(/[\u2010-\u2015\u2212]/g,'-');
+    for (let i=0; i<plain.length; i++) {
+      const c = plain[i];
+      if (c==='\u00ad') continue;
+      if (c==='-' && i && /[a-z]/i.test(plain[i-1])) {
+        let next = i+1;
+        while (next<plain.length && /\s/.test(plain[next])) next++;
+        if (next>i+1 && next<plain.length && /[a-z]/i.test(plain[next])) {
+          i=next-1;
+          continue;
+        }
+      }
+      const part = /\s/.test(c) ? ' ' : replacements[c] || c;
+      if (part===' ' && (!text || text.endsWith(' '))) continue;
+      text += part;
+      for (let j=0; j<part.length; j++) offsets.push(i);
+    }
+    if (text.endsWith(' ')) { text=text.slice(0,-1); offsets.pop(); }
+    return {text,offsets};
+  }
+  const norm = raw => normalize(raw).text;
+  function index(contents) {
+    // LaTeX commonly appends a centered folio to every page. A repeated
+    // baseline and sequential numbers distinguish it from prose ending in a digit.
+    const folios=contents.map(({items},i)=>{
+      const item=items.at(-1);
+      if (items.length>1 && item.str.trim()===String(i+1) && item.transform &&
+          items.at(-2).hasEOL) return Math.round(item.transform[5]);
+    });
+    const repeated=new Set(folios.filter((y,i)=>y!=null && folios.indexOf(y)!==i));
+    let raw = '';
+    const pages = contents.map(({items},i)=>{
+      if (i) raw+='\n';
+      const start = raw.length;
+      const runs = items.map((item,j)=>{
+        const at = raw.length;
+        if (j===items.length-1 && repeated.has(folios[i])) return {start:at,end:at};
+        raw += item.str;
+        const end = raw.length;
+        if (item.hasEOL) raw+='\n';
+        return {start:at,end};
+      });
+      return {page:i+1,start,end:raw.length,runs};
+    });
+    return {raw,pages,...normalize(raw)};
+  }
+  function locate(doc,start,end) {
+    const first = doc.pages.findLast(p=>p.start<=start);
+    const last = doc.pages.findLast(p=>p.start<end);
+    return {start,end,page:first.page,
+      prefix:Array.from(doc.raw.slice(Math.max(first.start,start-120),start)).slice(-60).join(''),
+      suffix:Array.from(doc.raw.slice(end,Math.min(last.end,end+120))).slice(0,60).join('')};
+  }
+  function candidates(doc,h) {
+    const quote = norm(h.quote), prefix = norm(h.prefix), suffix = norm(h.suffix);
+    if (!quote) return [];
+    const found = [];
+    for (let i=doc.text.indexOf(quote); i>=0; i=doc.text.indexOf(quote,i+1)) {
+      const end = i+quote.length;
+      let left=i, right=end, a=0, b=0;
+      if (doc.text[left-1]===' ') left--;
+      if (doc.text[right]===' ') right++;
+      while (a<prefix.length && doc.text[left-1-a]===prefix[prefix.length-1-a]) a++;
+      while (b<suffix.length && doc.text[right+b]===suffix[b]) b++;
+      // A short whole word must not become a substring of a different word.
+      if (quote.length<12 && (
+          (/^\w/.test(quote) && !/\w$/.test(h.prefix) && /\w$/.test(doc.text.slice(i-1,i))) ||
+          (/\w$/.test(quote) && !/^\w/.test(h.suffix) && /^\w/.test(doc.text.slice(end,end+1))))) continue;
+      const strong=Math.max(a,b)>=6;
+      if (quote.length<12 && !strong && (a!==prefix.length || b!==suffix.length)) continue;
+      const hit = locate(doc,doc.offsets[i],doc.offsets[end-1]+1);
+      const distance = Math.abs(hit.page-h.page);
+      const local = distance<=2 && a===prefix.length && b===suffix.length &&
+        (a+b>0 || (!norm(hit.prefix) && !norm(hit.suffix)));
+      if (quote.length<12 && !strong && !local) continue;
+      found.push({id:h.id,quote,hit,context:strong || local,
+        score:(a+b)*4 + Math.max(0,3-distance),distance});
+    }
+    return found.filter(c=>c.context || (quote.length>=12 && found.length===1));
+  }
+  function reconcile(doc,items,fingerprint) {
+    const matches = new Map(), used = new Map();
+    const choices = items.flatMap(h=>candidates(doc,h));
+    choices.sort((a,b)=>b.score-a.score || a.distance-b.distance || a.hit.start-b.hit.start);
+    for (const {id,quote,hit} of choices) {
+      if (matches.has(id)) continue;
+      if (!used.has(quote)) used.set(quote,new Set());
+      if (used.get(quote).has(hit.start)) continue;
+      used.get(quote).add(hit.start);
+      matches.set(id,hit);
+    }
+    const active = [];
+    for (const h of items) {
+      const hit = matches.get(h.id);
+      if (!hit) continue;
+      const {page,prefix,suffix} = hit;
+      active.push({...h,page,prefix,suffix,pdf_fingerprint:fingerprint});
+    }
+    return {matches,active};
+  }
+  return {norm,index,locate,reconcile};
+})();
+"""
+
+
+PDF_HIGHLIGHT_CLIENT = PDF_ANCHOR_CLIENT + r"""
+// One extraction per page, shared by the full-document scan and lazy text layers.
+const pdfTextCache = new WeakMap();
+function pageContent(page) {
+  if (!pdfTextCache.has(page)) pdfTextCache.set(page,page.getTextContent());
+  return pdfTextCache.get(page);
+}
+
+function pdfHighlights({root,api,notify,edit,enabled,section=()=>''}) {
+  const menu = document.createElement('div'), mini = document.createElement('div');
+  menu.className='hl-menu';
+  mini.className='hl-mini';
+  menu.hidden=mini.hidden=true;
+  document.body.append(menu,mini);
+  const list=document.createElement('div');
+  list.className='hl-list';
+  function button(parent,key,action) {
+    const b=document.createElement('button');
+    b.type='button';
+    b.className='hl-'+key;
+    UI.set(b,key==='edit'?'pdfEdit.edit':'hl.'+key);
+    b.onclick=action;
+    parent.append(b);
+    return b;
+  }
+  const prev=button(menu,'prev',()=>step(-1));
+  const next=button(menu,'next',()=>step(1));
+  menu.append(list);
+  const copy=button(menu,'copy',async ()=>{
+    const text=ordered().map(h=>{
+      const name=h.section ? ' ('+UI.t('hl.section',{name:h.section})+')' : '';
+      const quote=h.quote.replace(/\s+/g,' ').replace(/"/g,'\\"');
+      return '- '+UI.t('hl.page',{page:h.page})+name+': "'+quote+'"';
+    }).join('\n');
+    try { await navigator.clipboard.writeText(text); notify('hl.copied'); }
+    catch { notify('hl.copyError'); }
+  });
+  const clear=button(menu,'clear',()=>{
+    if (state.items.length && confirm(UI.t('hl.confirm',{count:state.items.length}))) {
+      remove(state.items.map(h=>h.id));
+    }
+  });
+  let state=null, writes=Promise.resolve(), selected, timer, down, jumping;
+  function close() {
+    clearTimeout(timer);
+    menu.hidden=mini.hidden=true;
+    state?.pill.setAttribute('aria-expanded','false');
+  }
+  function stop() {
+    close();
+    state=null;
+    selected=jumping=null;
+  }
+  function position(el,box,above=false) {
+    el.hidden=false;
+    const x=box.right-el.offsetWidth;
+    const y=above && box.top>el.offsetHeight+8 ? box.top-el.offsetHeight-6 : box.bottom+6;
+    el.style.left=Math.max(8,Math.min(innerWidth-el.offsetWidth-8,x))+'px';
+    el.style.top=Math.max(8,Math.min(innerHeight-el.offsetHeight-8,y))+'px';
+  }
+  function ordered() {
+    return state.items.map(h=>({...h,page:state.matches.get(h.id)?.page ?? h.page}))
+      .sort((a,b)=>a.page-b.page || (state.matches.get(a.id)?.start??Infinity)-(state.matches.get(b.id)?.start??Infinity));
+  }
+  function update() {
+    const {pill,items,matches}=state;
+    UI.set(pill,'hl.count',{count:items.length});
+    pill.classList.toggle('has-marks',!!items.length);
+    pill.disabled=false;
+    const add=document.querySelector('#sel-bubble .hl-add');
+    if (add) add.disabled=false;
+    prev.disabled=next.disabled=!matches.size;
+    copy.disabled=clear.disabled=!items.length;
+    clear.hidden=!state.mutable;
+    list.replaceChildren();
+    if (!items.length) list.append(UI.text('hl.empty'));
+    for (const h of ordered()) {
+      const row=document.createElement('div'), link=document.createElement('button');
+      link.className='hl-jump';
+      link.textContent='P'+h.page+' · “'+h.quote+'”';
+      link.title=h.quote;
+      link.disabled=!matches.has(h.id);
+      if (link.disabled) UI.attr(link,'title','hl.missing');
+      link.onclick=()=>jump(h.id);
+      row.append(link);
+      if (state.mutable) {
+        const x=button(row,'remove',()=>remove([h.id]));
+        x.removeAttribute('data-i18n');
+        x.textContent='×';
+        UI.attr(x,'aria-label','hl.remove');
+      }
+      list.append(row);
+    }
+    for (const layer of root.querySelectorAll('.textLayer')) paint(layer);
+  }
+  function display(view,result) {
+    view.items=result.highlights;
+    view.etag=result.etag;
+    const scan=pdfAnchors.reconcile(view.doc,view.items,view.fingerprint);
+    view.matches=scan.matches;
+    if (view===state) update();
+    return scan.active;
+  }
+  async function read() {
+    const r=await fetch(api);
+    if (!r.ok) throw new Error();
+    return r.json();
+  }
+  // Serialize local changes. Retry only the requested edits on the new ETag.
+  // An automatic pass owns only unchanged records from its original GET.
+  function save(view,change,automatic=false) {
+    writes=writes.then(async ()=>{
+      let items=view.items, etag=view.etag;
+      for (let attempt=0; attempt<4; attempt++) {
+        if (automatic && state!==view) return;
+        const highlights=change(items);
+        if (JSON.stringify(items)===JSON.stringify(highlights)) return display(view,{highlights,etag});
+        const response=await fetch(api,{method:'POST',
+          headers:{'Content-Type':'application/json','If-Match':etag},
+          body:JSON.stringify({highlights,...(automatic?view.guard:{})})});
+        if (response.status===412) {
+          const fresh=await read();
+          items=fresh.highlights;
+          etag=fresh.etag;
+          continue;
+        }
+        if (!response.ok) throw new Error();
+        const result=await response.json();
+        display(view,result);
+        const removed=items.length-highlights.length;
+        if (automatic && removed && view===state) notify('hl.cleared',{removed,count:highlights.length});
+        return;
+      }
+      throw new Error();
+    }).catch(()=>notify('hl.saveError'));
+  }
+  async function load(pages,fingerprint,guard,mutable) {
+    stop();
+    const pill=document.getElementById('hl-pill');
+    const view=state={pill,fingerprint,guard,mutable,items:[],matches:new Map()};
+    UI.set(pill,'hl.count',{count:0});
+    pill.disabled=true;
+    pill.classList.remove('has-marks');
+    pill.onclick=()=>{
+      const show=menu.hidden;
+      close();
+      if (show) {
+        position(menu,pill.getBoundingClientRect());
+        pill.setAttribute('aria-expanded','true');
+      }
+    };
+    try {
+      const [contents,result]=await Promise.all([Promise.all(pages.map(pageContent)),writes.then(read)]);
+      if (state!==view) return;
+      if (!contents.length || contents.some(c=>!Array.isArray(c?.items) ||
+          c.items.some(item=>typeof item.str!=='string'))) throw new Error();
+      view.doc=pdfAnchors.index(contents);
+      const active=display(view,result);
+      if (!guard || !view.doc.text) return;
+      const original=new Map(view.items.filter(h=>h.pdf_fingerprint!==fingerprint)
+        .map(h=>[h.id,JSON.stringify(h)]));
+      if (!original.size) return;
+      const changes=new Map(active.map(h=>[h.id,h]));
+      save(view,items=>items.flatMap(h=>original.get(h.id)===JSON.stringify(h) ?
+        changes.get(h.id) || [] : h),true);
+    } catch {
+      if (view===state) notify('hl.loadError');
+    }
+  }
+  function remove(ids) {
+    mini.hidden=true;
+    const targets=new Set(ids);
+    if (state?.mutable) save(state,items=>items.filter(h=>!targets.has(h.id)));
+  }
+
+  function add(layer,range) {
+    if (!state?.doc || !state.mutable || !layer.isConnected) return notify('hl.loadError');
+    const {doc,fingerprint}=state;
+    const page=doc.pages[Number(layer.dataset.page)-1];
+    let start,end;
+    layer.pdfRuns.forEach((span,i)=>{
+      const node=span.firstChild;
+      if (!node || page.runs[i].start===page.runs[i].end || !range.intersectsNode(node)) return;
+      const a=page.runs[i].start+(node===range.startContainer ? range.startOffset : 0);
+      const b=page.runs[i].start+(node===range.endContainer ? range.endOffset : node.length);
+      if (a<b) { start??=a; end=b; }
+    });
+    if (start==null) return;
+    const raw=doc.raw.slice(start,end), quote=raw.trim();
+    start+=raw.length-raw.trimStart().length;
+    if (!quote) return;
+    end=start+quote.length;
+    const {prefix,suffix}=pdfAnchors.locate(doc,start,end);
+    const h={id:'hl_'+crypto.randomUUID(),page:page.page,quote,prefix,suffix,
+      pdf_fingerprint:fingerprint,created_at:new Date().toISOString(),
+      section:Array.from(section(page.page)).slice(0,512).join('')};
+    getSelection()?.removeAllRanges();
+    if ([...state.matches.values()].some(m=>m.start===start && m.end===end)) return;
+    const hit=pdfAnchors.reconcile(doc,[...state.items,h],fingerprint).matches.get(h.id);
+    if (!hit || hit.start!==start) return notify('hl.selectionError');
+    save(state,items=>[...items,h]);
+  }
+  function bindSelection(bubble,layer,range,dismiss) {
+    const b=bubble.querySelector('.hl-add');
+    b.hidden=!state?.mutable;
+    b.disabled=!state?.doc;
+    const snapshot=range.cloneRange();
+    b.onclick=()=>{
+      add(layer,snapshot);
+      dismiss();
+    };
+  }
+  function paint(layer) {
+    if (!state?.doc || !layer.pdfRuns || !layer.isConnected) return;
+    const stage=layer.parentElement;
+    stage.querySelector('.hl-layer')?.remove();
+    const page=state.doc.pages[Number(layer.dataset.page)-1];
+    const marks=document.createElement('div');
+    marks.className='hl-layer';
+    const box=stage.getBoundingClientRect(), range=new Range();
+    for (const [id,hit] of state.matches) {
+      if (page.start>=hit.end || page.end<=hit.start) continue;
+      page.runs.forEach(({start,end},i)=>{
+        if (start>=hit.end || end<=hit.start || start===end) return;
+        const node=layer.pdfRuns[i]?.firstChild;
+        if (!node || !node.data.trim()) return;
+        range.setStart(node,Math.max(0,hit.start-start));
+        range.setEnd(node,Math.min(node.length,hit.end-start));
+        for (const r of range.getClientRects()) {
+          if (!r.width || !r.height) continue;
+          const mark=document.createElement('div');
+          mark.className='hl-rect';
+          mark.dataset.hid=id;
+          Object.assign(mark.style,{left:r.left-box.left+'px',top:r.top-box.top+'px',
+            width:r.width+'px',height:r.height+'px'});
+          marks.append(mark);
+        }
+      });
+    }
+    if (marks.childElementCount) stage.append(marks);
+    if (jumping && state.matches.get(jumping)?.page===page.page) reveal(stage,jumping);
+  }
+  function step(delta) {
+    const items=ordered().filter(h=>state.matches.has(h.id));
+    const at=items.findIndex(h=>h.id===selected);
+    jump(items[(at<0 ? (delta>0?0:items.length-1) : (at+delta+items.length)%items.length)].id);
+  }
+  function reveal(stage,id) {
+    const marks=stage.querySelectorAll('[data-hid="'+id+'"]');
+    if (!marks.length) return;
+    jumping=null;
+    marks[0].scrollIntoView({block:'center',inline:'center',behavior:'smooth'});
+    for (const mark of marks) {
+      mark.classList.remove('hl-pulse');
+      requestAnimationFrame(()=>mark.classList.add('hl-pulse'));
+    }
+  }
+  function jump(id) {
+    const page=state.matches.get(id).page;
+    const stage=root.querySelector('.pdf-page-stage[data-page="'+page+'"],.sheet[data-index="'+(page-1)+'"]');
+    close();
+    if (!stage) return;
+    selected=jumping=id;
+    reveal(stage,id);
+    if (jumping) stage.scrollIntoView({block:'center',behavior:'instant'});
+  }
+  document.addEventListener('pointerdown',e=>{
+    if (!e.target.closest('.hl-menu,.hl-mini,#hl-pill')) close();
+    down=e.button===0 && root.contains(e.target) ? {x:e.clientX,y:e.clientY} : null;
+  });
+  document.addEventListener('pointermove',e=>{
+    if (down && Math.hypot(e.clientX-down.x,e.clientY-down.y)>5) down=null;
+  });
+  document.addEventListener('keydown',e=>{ if (e.key==='Escape') close(); });
+  document.addEventListener('scroll',e=>{
+    if (menu.contains(e.target)) return;
+    clearTimeout(timer);
+    mini.hidden=true;
+    if (state && !menu.hidden) position(menu,state.pill.getBoundingClientRect());
+  },true);
+  window.addEventListener('resize',close);
+  root.addEventListener('dblclick',close);
+  root.addEventListener('click',e=>{
+    const stage=e.target.closest('.pdf-page-stage,.sheet');
+    if (!stage || !down || !state?.mutable || e.detail>1 || e.shiftKey || !enabled() ||
+        !getSelection().isCollapsed || e.target.closest('.pdf-annot-badge')) return;
+    const mark=[...stage.querySelectorAll('.hl-rect')].findLast(m=>{
+      const r=m.getBoundingClientRect();
+      return e.clientX>=r.left && e.clientX<=r.right && e.clientY>=r.top && e.clientY<=r.bottom;
+    });
+    if (!mark) return;
+    const span=e.target.closest('.textLayer span');
+    const point=span && pdfPoint(span,e.clientX,e.clientY);
+    timer=setTimeout(()=>{
+      if (!mark.isConnected || !getSelection().isCollapsed) return;
+      mini.replaceChildren();
+      button(mini,'remove',()=>remove([mark.dataset.hid]));
+      const open=edit();
+      if (point && open) button(mini,'edit',()=>{close(); open(point);});
+      position(mini,mark.getBoundingClientRect(),true);
+    },240);
+  });
+  return {load,stop,paint,bindSelection};
+}
+"""
+
+
+PDF_LAYER_CLIENT = PDF_HIGHLIGHT_CLIENT + r"""
+// Measure logical PDF points from the top left. Canvas pixels include DPR.
+function pdfPoint(span, clientX, clientY, selection) {
+  const layer = span?.closest('.textLayer');
+  if (!layer || !span.textContent.trim()) return;
+  const rect = layer.getBoundingClientRect(), scale = Number(layer.dataset.scale);
+  const spans = [...layer.querySelectorAll('span:not(.markedContent)')];
+  const at = spans.indexOf(span);
+  if (at < 0) return;
+  const half = rect.left + rect.width/2;
+  function nearby(step) {
+    let result = '';
+    for (let i=at+step; spans[i] && result.length<100; i+=step) {
+      const box = spans[i].getBoundingClientRect();
+      if (box.width < rect.width*.46 && (box.left+box.width/2 < half) !== (clientX < half)) continue;
+      const run = spans[i].textContent;
+      result = step<0 ? run+' '+result : result+' '+run;
+    }
+    return step<0 ? result.slice(-100) : result.slice(0,100);
+  }
+  const quote = span.textContent.trim();
+  const word = selection?.word || '';
+  return {layer,hit:selection, page:Number(layer.dataset.page), x:(clientX-rect.left)/scale,
+    y:(clientY-rect.top)/scale, quote, context:nearby(-1)+quote+nearby(1), word};
+}
+
+function pdfSelectionPoint(range) {
+  const node = range.startContainer;
+  const el = node.nodeType===1 ? node : node.parentElement;
+  const span = el.closest('.textLayer span') || el.querySelector('.textLayer span');
+  const box = [...range.getClientRects()].find(r=>r.width && r.height);
+  if (!span || !box) return;
+  const selection = editHit(span);
+  const point = pdfPoint(span,box.left+box.width/2,box.top+box.height/2,selection);
+  if (point && selection?.word && selection.word.length<180) {
+    // A longer selection can disambiguate an isolated short number or word.
+    if (selection.word.length>point.quote.length) point.quote = selection.word;
+  }
+  return point;
+}
+
+function bindPdfEditing(root, options) {
+  let locating = false;
+  async function open(point) {
+    if (!point || locating || !options.enabled() || document.querySelector('.pdf-editor')) return;
+    locating = true;
+    const {layer, hit, ...coords} = point;
+    const config = options.context(coords.page);
+    options.dismiss();
+    getSelection()?.removeAllRanges();
+    try {
+      const response = await fetch(options.api+'/locate', {
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({...coords,...config,lang:UI.lang})
+      });
+      const src = await response.json();
+      if (!layer.isConnected) return;
+      if (!src.ok) return options.notify(src.reason ? 'pdfEdit.'+src.reason : 'pdfEdit.error');
+      if (options.proposal && src.rev!==config.expected_rev) return options.notify('pr.stalePreview');
+      pdfEditor(src, hit, config, options, options.capture());
+    } catch { options.notify('pdfEdit.error'); }
+    finally { locating = false; }
+  }
+  root.addEventListener('dblclick',e=>{
+    const span = e.target.closest('.textLayer span');
+    if (!span || e.shiftKey || e.button!==0 || !options.enabled()) return;
+    e.preventDefault();
+    open(pdfPoint(span,e.clientX,e.clientY,editHit(span)));
+  });
+  return open;
+}
+
+function pdfEditor(src, hit, config, options, position) {
+  const panel = document.createElement('dialog');
+  panel.className = 'edit-panel pdf-editor';
+  panel.setAttribute('aria-labelledby','edit-title');
+  panel.append(document.getElementById('edit-template').content.cloneNode(true));
+  const get = selector=>panel.querySelector(selector);
+  const input = get('textarea'), cancel = get('#edit-cancel'), save = get('#edit-build');
+  const error = get('.edit-error'), compare = get('details');
+  const proposal = options.proposal;
+  const newline = src.content.match(/\r\n?|\n/)?.[0] || '\n';
+  const label = 'pdfEdit.'+(proposal ? config.mode : 'clean');
+  let busy = false, pending = null;
+  UI.set(get('#edit-title'),'edit.tex');
+  get('.edit-file').textContent = src.file+' · L'+src.start_line+'–L'+src.end_line;
+  const pill = document.createElement('span');
+  pill.className = 'edit-method';
+  UI.set(pill,'pdfEdit.'+src.method);
+  get('.edit-head').append(pill);
+  UI.set(get('.edit-hint'),proposal ? 'pr.onlyPR' : src.latest ? 'edit.syncHint' : 'edit.liveHint',
+    {latest:src.latest});
+  const full = document.createElement('details');
+  full.className = 'full-source';
+  full.innerHTML = '<summary></summary><pre></pre>';
+  UI.set(full.firstChild,'pdfEdit.file');
+  full.lastChild.textContent = src.content;
+  get('.edit-body').after(full);
+  const note = document.createElement('input');
+  if (proposal) {
+    note.className = 'edit-note';
+    note.maxLength = 240;
+    UI.attr(note,'placeholder','pr.noteOptional');
+    UI.attr(note,'aria-label','pr.note');
+    get('.edit-foot').before(note);
+  }
+  get('#edit-save').remove();
+  UI.set(cancel,'edit.cancel');
+  save.hidden = false;
+  save.classList.add('primary');
+  UI.set(save,label);
+  input.value = src.raw_text;
+  const initial = input.value;
+  document.body.append(panel);
+  panel.showModal();
+  const observer = sizeEditor(panel,input,()=>{});
+  const at = editOffset(initial,hit);
+  input.focus({preventScroll:true});
+  input.setSelectionRange(at,at);
+  initTexEditor(panel,input,src,src.file,at);
+  function warn(key, args, title, text) {
+    UI.set(error,key,args);
+    error.hidden = false;
+    if (title) {
+      UI.set(compare.firstElementChild,title,args);
+      compare.lastElementChild.textContent = text || '';
+      compare.hidden = false;
+      compare.open = true;
+    }
+    panel.scrollTop = panel.scrollHeight;
+  }
+  function leaving(e) {
+    if (busy || input.value!==initial || note.value) { e.preventDefault(); e.returnValue=''; }
+  }
+  window.addEventListener('beforeunload',leaving);
+  function close() {
+    window.removeEventListener('beforeunload',leaving);
+    observer.disconnect();
+    panel.close();
+    panel.remove();
+    if (pending) options.refresh(pending,src.file,position);
+  }
+  function lock(flag) {
+    busy = save.disabled = input.readOnly = note.readOnly = cancel.disabled = flag;
+    lockVisual(panel,flag);
+    UI.set(save,flag ? 'pr.savingBuild' : label);
+  }
+  async function submit() {
+    if (busy) return;
+    lock(true);
+    error.hidden = compare.hidden = true;
+    const content = input.value.replace(/\n/g,newline);
+    const data = {mode:'block',file:src.file,content,expected_etag:src.etag};
+    if (proposal) Object.assign(data,{expected_rev:src.rev,expected_live_sha256:src.live_sha256,
+      start:src.start,end:src.end,note:note.value,rebuild_preview:config.mode,
+      selected_files:options.selection(src.file)});
+    else Object.assign(data,{section:src.section,raw_start:src.start,raw_end:src.end,
+      pdf_version:config.mode==='redline' ? config.target : config.ver,
+      expected_block_text:src.expected_block_text,rebuild:true});
+    try {
+      const {status,result} = await options.submit(data);
+      if ([409,412].includes(status)) {
+        if (!proposal) return warn('edit.conflict',{},'edit.disk',result.content);
+        warn('pr.stale');
+        try {
+          const latest = await options.read(src.file);
+          warn('pr.stale',{number:latest.rev},'pr.current',latest.content);
+        } catch { /* Preserve the draft even if the candidate disappeared. */ }
+        return;
+      }
+      if (!result.ok) return warn('edit.saveFailure',{detail:result.error || ''});
+      const build = proposal ? result.preview : result.build;
+      const chars = Array.from(src.content);
+      chars.splice(src.start,src.end-src.start,content);
+      src.content = full.lastChild.textContent = chars.join('');
+      src.end = src.start+Array.from(content).length;
+      src.expected_block_text = content;
+      if (proposal) {
+        pending = result;
+        src.rev = result.pr.current_rev;
+        src.etag = result.pr.files[src.file]?.pr_sha256 ?? src.live_sha256;
+      } else src.etag = result.etag;
+      if (!build?.ok) return warn(proposal ? 'pdfEdit.failed' : 'edit.buildFailure',
+        {number:src.rev},'edit.log',build?.log || build?.error);
+      if (!proposal) {
+        const failure = await options.reload(position);
+        if (failure) return warn('pdfEdit.reload',{},'edit.log',failure);
+        options.notify('pdfEdit.success');
+      }
+      close();
+    } catch(err) { warn('edit.saveFailure',{detail:err.message}); }
+    finally { if (panel.isConnected) lock(false); }
+  }
+  save.onclick = submit;
+  cancel.onclick = close;
+  panel.oncancel = e=>{ e.preventDefault(); if (!busy) close(); };
+  panel.onkeydown = e=>{
+    e.stopPropagation();
+    if (!e.isComposing && (e.metaKey||e.ctrlKey) && e.key==='Enter') {
+      e.preventDefault();
+      submit();
+    }
+  };
+}
+
 function alignTextRuns(spans, items, viewport) {
   // PDF.js measures fonts on a DPR-scaled canvas. Browser fallback fonts and
   // CSS hinting may still differ. Batch reads, then correct horizontal runs
@@ -5179,17 +6012,23 @@ function alignTextRuns(spans, items, viewport) {
 }
 
 async function renderPdfText(pdfjsLib, job, page, viewport, layer) {
-  const content = await page.getTextContent();
+  const content = await pageContent(page);
   // A PR sheet can be reused at a new zoom while extraction is in flight.
   if (!layer.isConnected) return;
   // The surrounding UI language must not change PDF.js's font metrics.
   layer.lang = content.lang || 'en';
+  layer.dataset.page = page.pageNumber;
+  layer.dataset.scale = viewport.scale;
   pdfjsLib.setLayerDimensions(layer, viewport);
   const text = new pdfjsLib.TextLayer({ textContentSource: content, container: layer, viewport });
   job.text = text;
   try {
     await text.render();
-    if (layer.isConnected) alignTextRuns(text.textDivs, content.items, viewport);
+    if (layer.isConnected) {
+      alignTextRuns(text.textDivs, content.items, viewport);
+      layer.pdfRuns=text.textDivs;
+      highlights.paint(layer);
+    }
   } finally {
     if (job.text === text) job.text = null;
   }
@@ -5224,8 +6063,9 @@ def render_pdf_html(query=None, accept_language="") -> str:
         "MOBILESTYLE": MOBILE_STYLE,
         "MOBILECLIENT": MOBILE_CLIENT,
         "POSITIONCLIENT": POSITION_CLIENT,
-        "LAYERSTYLE": PDF_LAYER_STYLE,
-        "LAYERCLIENT": PDF_LAYER_CLIENT,
+        "LAYERSTYLE": EDIT_PANEL_STYLE + PDF_LAYER_STYLE,
+        "EDITOR": EDIT_TEMPLATE,
+        "LAYERCLIENT": EDIT_SURFACES + PDF_LAYER_CLIENT,
         "TITLE": html.escape(doc_title),
         "VENUE": html.escape(" · ".join(filter(None, [venue, "LaTeX PDF" if has_source() else "PDF"]))),
         "HINT": hint,
@@ -5245,6 +6085,8 @@ PDF_HTML = r'''<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>@@TITLE@@ · @@TAB@@</title>
+<link rel="stylesheet" href="/assets/katex/katex.min.css">
+<script src="/assets/katex/katex.min.js"></script>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 
 <script>
@@ -5863,6 +6705,7 @@ textarea.tone-field:focus { border-color: var(--tone-accent); }
       </div>
 
       <div class="tb-group">
+        <button id="hl-pill" type="button" disabled aria-expanded="false"></button>
         <a class="tone-btn" id="pdf-download" download data-i18n="pdf.download"></a>
         <button class="tone-btn" type="button" data-variant="primary" onclick="toggleDrawer()">
           <span data-i18n="pdf.notes"></span>
@@ -5883,7 +6726,10 @@ textarea.tone-field:focus { border-color: var(--tone-accent); }
   </div>
 </div>
 
-<div id="sel-bubble"><button class="sel-action" data-i18n="pdf.selection"></button></div>
+@@EDITOR@@
+<div id="sel-bubble"><button class="sel-action" data-i18n="pdf.selection"></button>
+  <button class="hl-add" data-i18n="hl.add"></button>
+  <button class="pdf-edit-selection" data-i18n="pdfEdit.edit" hidden></button></div>
 
 <div id="modal-bg" class="modal-scrim" onclick="if(event.target===this) closeComposer()">
   <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title">
@@ -6052,7 +6898,7 @@ window.stepZoom = delta => {
 let tapStart, lastTap;
 column.addEventListener('pointerdown', e => {
   const stage = e.target.closest('.pdf-page-stage');
-  if (!touchUI() || !e.isPrimary || !stage || TOOL_MODE !== 'text' || e.shiftKey ||
+  if (!touchUI() || e.pointerType !== 'touch' || !e.isPrimary || !stage || TOOL_MODE !== 'text' || e.shiftKey ||
       e.button !== 0 || hitTest(e) || !getSelection().isCollapsed) {
     tapStart = lastTap = null;
     return;
@@ -6222,6 +7068,13 @@ function selectionDraft() {
   PENDING_SEL = { kind: 'text', page, section: PAGE_SECTIONS[page] || '', quote, rects: boxes };
   previewQuote(quote);
   const bubble = $('sel-bubble');
+  const edit = bubble.querySelector('.pdf-edit-selection');
+  highlights.bindSelection(bubble,layer,range,hideSelBubble);
+  edit.hidden = !pdfEditable();
+  if (!edit.hidden) {
+    const point = pdfSelectionPoint(range);
+    edit.onclick = () => editPdfText(point);
+  }
   bubble.style.display = 'inline-flex';
   const last = sel.focusNode === range.startContainer && sel.focusOffset === range.startOffset ? rects[0] : rects.at(-1);
   const left = Math.min(innerWidth - bubble.offsetWidth - 8, Math.max(8, last.left + (last.width - bubble.offsetWidth) / 2));
@@ -6794,7 +7647,7 @@ async function buildOutline(doc) {
   if (!items.length) {
     // Without hyperref, PDF.js may split a heading's number and title across runs.
     for (let p = 1; p <= doc.numPages && doc === PDF_DOC; p++) {
-      const { items: runs } = await pages[p - 1].getTextContent();
+      const { items: runs } = await pageContent(pages[p - 1]);
       let line = '';
       let baseline, right, height = 0;
       function flush() {
@@ -6941,6 +7794,7 @@ function releasePage(stage) {
   job.canvas.remove();
   job.canvas.width = job.canvas.height = 0;
   job.layer.remove();
+  stage.querySelector('.hl-layer')?.remove();
   stage.querySelector('.page-error')?.remove();
   delete stage.dataset.rendered;
 }
@@ -6980,8 +7834,8 @@ async function paintPage(stage) {
   }
 }
 
-function renderAllPages(anchor = null, restore = false) {
-  const pos = pageObserver && pageObserver.root !== observerRoot() ? lastPosition : readingPosition();
+function renderAllPages(anchor = null, restore = false, saved = null) {
+  const pos = saved || (pageObserver && pageObserver.root !== observerRoot() ? lastPosition : readingPosition());
   const generation = ++viewGeneration;
   pageObserver?.disconnect();
   for (const stage of renders.keys()) releasePage(stage);
@@ -7141,6 +7995,8 @@ async function openOriginal(context, id) {
 }
 
 function showPdfError(key, log) {
+  highlights.stop();
+  $('hl-pill').disabled=true;
   pageObserver?.disconnect();
   pageObserver = lastPosition = null;
   ++viewGeneration;
@@ -7164,7 +8020,7 @@ function showPdfError(key, log) {
   renderAllAnnotations();
 }
 
-async function loadPdfDocument(force = false, annotationId = null) {
+async function loadPdfDocument(force = false, annotationId = null, editedPosition = null) {
   // Leave the current document readable while compiling. Its annotations keep
   // their original context until the replacement PDF and every page are ready.
   const number = ++loadNumber;
@@ -7204,10 +8060,12 @@ async function loadPdfDocument(force = false, annotationId = null) {
     if (number !== loadNumber) return;
     $('meta-version').innerHTML = red ? versionHtml(params.base) + ' → ' + versionHtml(params.target) : versionHtml(params.ver);
     if (!response.ok || meta.ok === false) {
+      if (editedPosition) return meta.log || meta.error || UI.t('pdfEdit.reload');
       showPdfError('pdf.metaError', [meta.error, meta.log].filter(Boolean).join('\n'));
       return;
     }
     if (!red && !meta.exists) {
+      if (editedPosition) return UI.t('pdfEdit.reload');
       showPdfError(meta.can_rebuild ? 'pdf.buildHint' : 'pdf.noPdf');
       return;
     }
@@ -7217,7 +8075,7 @@ async function loadPdfDocument(force = false, annotationId = null) {
       url: url + '&t=' + meta.mtime,
       cMapUrl: '/assets/pdfjs/cmaps/', cMapPacked: true,
       standardFontDataUrl: '/assets/pdfjs/standard_fonts/',
-      isEvalSupported: false
+      isEvalSupported: false, stopAtErrors: true
     });
     const doc = await task.promise;
     const next = await Promise.all(Array.from({length:doc.numPages}, (_,i) => doc.getPage(i+1)));
@@ -7228,11 +8086,15 @@ async function loadPdfDocument(force = false, annotationId = null) {
     pages = next;
     loadedContext = context;
     PAGE_SECTIONS = {};
+    const guard=meta.highlight_revision && (!meta.pages || meta.pages===doc.numPages) ?
+      {expected_pdf:meta.highlight_revision} : null;
+    const fingerprint=meta.highlight_revision || [context,meta.mtime,meta.size_bytes,doc.fingerprints[0]].join(':');
+    highlights.load(next,fingerprint,guard,red || params.ver==='live' || params.ver===ver.options[1]?.value);
     $('pdf-download').href = url + '&download=1';
     $('meta-pages').textContent = doc.numPages;
     $('meta-mtime').textContent = meta.mtime_str || new Date(meta.mtime*1000).toLocaleString(UI.lang,{hour12:false});
     buildSidebarNav(doc.numPages);
-    renderAllPages(null, (!old || switching) && !annotationId);
+    renderAllPages(null, (!old || switching) && !annotationId, editedPosition);
     restoringPosition = false;
     $('outline-list').innerHTML = UI.html('pdf.outlineLoading');
     buildOutline(doc).catch(() => {
@@ -7241,6 +8103,7 @@ async function loadPdfDocument(force = false, annotationId = null) {
     if (old) await old.destroy();
     return number === loadNumber;
   } catch (err) {
+    if (editedPosition) return err.message;
     if (number === loadNumber) showPdfError('pdf.loadError', err.message);
   } finally {
     if (number === loadNumber) {
@@ -7251,6 +8114,26 @@ async function loadPdfDocument(force = false, annotationId = null) {
     if (task) await task.destroy();
   }
 }
+
+const pdfEditable=()=>canCompile && !compiling && (loadedContext==='live' ||
+  loadedContext.startsWith('redline:') || loadedContext===ver.options[1]?.value);
+const highlights=pdfHighlights({
+  root:column,api:'/api/pdf/highlights',notify:pdfToast,section:p=>PAGE_SECTIONS[p]||'',
+  enabled:()=>TOOL_MODE==='text' && !drawing && !PENDING_DRAFT,
+  edit:()=>pdfEditable() && editPdfText
+});
+const editPdfText = bindPdfEditing(column,{
+  api:'/api/pdf', submit:data=>postEdit(data,data.expected_etag,true),
+  enabled:()=>TOOL_MODE==='text' && !drawing && !PENDING_DRAFT && !compiling &&
+    loadedContext===(pdfMode==='redline' ? 'redline:'+base.value+'->'+target.value : ver.value),
+  context:page=>({section:PAGE_SECTIONS[page] || '', mode:pdfMode,
+    ver:ver.value,base:base.value,target:target.value}),
+  notify:pdfToast, dismiss:hideSelBubble, capture:readingPosition,
+  reload:async position=>{
+    const loaded=await loadPdfDocument(false,null,position);
+    return loaded===true ? null : loaded || UI.t('pdfEdit.reload');
+  }
+});
 
 async function rebuildPdf() {
   if (rebuild.disabled) return;
@@ -7334,13 +8217,13 @@ def render_pr_html(pr_id=None, unavailable=None, *, query=None, accept_language=
     fields = {
         "TITLE": html.escape(cfg.get("title") or "Paper Review Studio"),
         "LABEL": labels[TAB_ROUTES[route]], "EMBLEM": TONE_EMBLEM, "SWITCH": studio_switch(route, labels),
-        "STYLE": SWITCH_STYLE + PR_STYLE + PDF_LAYER_STYLE + EDIT_PANEL_STYLE,
+        "STYLE": SWITCH_STYLE + PR_STYLE + EDIT_PANEL_STYLE + PDF_LAYER_STYLE,
         "SYNC": THEME_SYNC + BADGE_CLIENT,
         "LANG": ui_i18n.BUTTON, "SUN": ICON_SUN, "MOON": ICON_MOON, "ID": json.dumps(pr_id),
         "PDF": html.escape(PDF_PATH.name if PDF_PATH else "main.pdf"),
         "WORKSPACE": hashlib.sha256(os.fsencode(Path(WORKSPACE).resolve())).hexdigest()[:16],
         "CLIENT": POSITION_CLIENT + EDIT_SURFACES + PDF_LAYER_CLIENT + PR_CLIENT if not unavailable else "",
-        "EDITOR": (EDIT_TEMPLATE + '<button id="sel-bubble" hidden data-i18n="pr.selection"></button>') if pr_id else "",
+        "EDITOR": (EDIT_TEMPLATE + '<div id="sel-bubble" class="pr-selection" hidden></div>') if pr_id else "",
         "CONTENT": ('<section class="box pad" data-i18n="pr.unavailable"></section>'
                     if unavailable else '<div class="quiet" data-i18n="pr.loading"></div>'),
     }
@@ -8328,14 +9211,62 @@ function compose(anchor,existing) {
   drawComments();
   $('#body').focus();
 }
+let highlights;
 if (id) {
   const bubble=$('#sel-bubble');
+  const pdfEditable=()=>!building && !!previews?.[tab]?.pdf_url && tab!=='files' && active(pr);
+  highlights=pdfHighlights({root:app,api:api+'/highlights',notify:(key,args)=>toast(UI.html(key,args)),
+    enabled:()=>!building,edit:()=>pdfEditable() && editPdfText});
+  const editPdfText=bindPdfEditing(app,{
+    api, proposal:true,
+    submit:async data=>{
+      try { return {status:200,result:await request('/edit',data)}; }
+      catch(err) {
+        if (!err.result) throw err;
+        return {status:err.code,result:err.result};
+      }
+    },
+    enabled:pdfEditable,
+    context:()=>({mode:tab,expected_rev:pr.current_rev,
+      file:new URL(previews[tab].pdf_url,location.href).searchParams.get('file')}),
+    notify:key=>toast(UI.html(key)), dismiss:()=>{ bubble.hidden=true; },
+    capture:()=>{ viewer?.save(); return audit[tab]; }, read:readCandidate,
+    selection:file=>[...new Set([...selected,file])],
+    refresh:(result,file,position)=>{
+      remember({[tab]:position});
+      refreshCandidate(result,audit.files,file,false);
+    }
+  });
   function selectionAction() {
     bubble.hidden=true;
     const sel=getSelection();
-    if (editing || tab!=='files' || !sel?.rangeCount || sel.isCollapsed) return;
+    if (editing || !sel?.rangeCount || sel.isCollapsed) return;
     const range=sel.getRangeAt(0);
     const node=range.commonAncestorContainer;
+    bubble.onclick=null;
+    bubble.classList.toggle('pdf-selection',tab!=='files');
+    if (tab!=='files') {
+      const layer=(node.nodeType===1?node:node.parentElement)?.closest('.sheet .textLayer');
+      if (!layer || !sel.toString().trim()) return;
+      const point=pdfSelectionPoint(range);
+      const box=range.getBoundingClientRect();
+      bubble.innerHTML='<button class="hl-add"></button><button class="pdf-edit-selection"></button><button class="sel-dismiss">×</button>';
+      UI.set(bubble.firstChild,'hl.add');
+      highlights.bindSelection(bubble,layer,range,()=>bubble.hidden=true);
+      const edit=bubble.querySelector('.pdf-edit-selection');
+      UI.set(edit,'pdfEdit.edit');
+      edit.hidden=!point || !pdfEditable();
+      edit.onclick=()=>editPdfText(point);
+      UI.attr(bubble.lastChild,'aria-label','clearSelection');
+      bubble.lastChild.onclick=()=>{ bubble.hidden=true; sel.removeAllRanges(); };
+      bubble.hidden=false;
+      bubble.style.left=Math.max(8,Math.min(innerWidth-bubble.offsetWidth-8,
+        box.left+(box.width-bubble.offsetWidth)/2))+'px';
+      bubble.style.top=(box.top>readingLine()+54 ? box.top-bubble.offsetHeight-6 : box.bottom+6)+'px';
+      return;
+    }
+    bubble.innerHTML='<button></button>';
+    UI.set(bubble.firstChild,'pr.selection');
     const body=(node.nodeType===1?node:node.parentElement)?.closest('.prose,.line code');
     const anchor=body?.closest('[data-anchor]');
     const quote=sel.toString().trim();
@@ -8495,6 +9426,8 @@ UI.onChange(()=>{
 
 let viewer=null, building=false;
 function stopViewer() {
+  highlights?.stop();
+  if (id) $('#sel-bubble').hidden=true;
   viewer?.destroy(); viewer=null;
 }
 async function showPDF(url) {
@@ -8503,7 +9436,7 @@ async function showPDF(url) {
   if (!port.isConnected || previews[kind]?.pdf_url!==url) return;
   lib.GlobalWorkerOptions.workerSrc='/assets/pdfjs/pdf.worker.min.mjs';
   const task=lib.getDocument({url,cMapUrl:'/assets/pdfjs/cmaps/',cMapPacked:true,
-    standardFontDataUrl:'/assets/pdfjs/standard_fonts/',isEvalSupported:false});
+    standardFontDataUrl:'/assets/pdfjs/standard_fonts/',isEvalSupported:false,stopAtErrors:true});
   const clamp=value=>Math.min(4,Math.max(1,value));
   let preset=audit[kind]?.zoom;
   let zoom=preset==='col' ? 1.85 : Number.isFinite(preset) ? clamp(preset) : 1;
@@ -8542,7 +9475,10 @@ async function showPDF(url) {
     if (!sheets.length) return;
     const page=atLine(readingLine());
     const args={page:page.page.pageNumber,total:sheets.length,zoom:Math.round(zoom*100)};
-    if (counter.textContent!==UI.t('pr.page',args)) UI.set(counter,'pr.page',args);
+    if (counter.textContent!==UI.t('pr.page',args)) {
+      counter.dataset.position=args.page+'/'+args.total+'\n'+args.zoom+'%';
+      UI.set(counter,'pr.page',args);
+    }
   }
   function snapshot() {
     const line=readingLine(), sheet=atLine(line), rect=sheet.node.getBoundingClientRect();
@@ -8631,6 +9567,12 @@ async function showPDF(url) {
     const doc=await task.promise;
     const pages=await Promise.all(Array.from({length:doc.numPages},(_,i)=>doc.getPage(i+1)));
     if (stopped) return;
+    const rev=previews[kind].rev;
+    const expectedPages=previews[kind].pages;
+    const guard=kind==='preview' && rev===pr.current_rev && selected.size===files.length &&
+      (!expectedPages || expectedPages===doc.numPages) ?
+      {expected_rev:rev} : null;
+    highlights.load(pages,new URL(url,location.href).searchParams.get('file'),guard,true);
     port.replaceChildren();
     sheets=pages.map((page,i)=>{
       const node=document.createElement('div');
@@ -8668,12 +9610,16 @@ function pdfTab() {
     chip('undefined',r.undefined_refs||r.undefined_cites?'bad':'good',{refs:r.undefined_refs,cites:r.undefined_cites}))+
     (r.cached?chip('cached'):'');
   $('#build-result').innerHTML=logView(r)+`<div class="row tools">
-    ${btn('fit',label('fit'))+btn('column',label('column'))}
+    ${btn('fit',label('fit')+label('fitShort'),UI.attrs('title','pr.fit'))}
+    ${btn('column',label('column')+label('columnShort'),UI.attrs('title','pr.column'))}
     ${btn('minus','−',UI.attrs('aria-label','pr.zoomOut'))+btn('plus','+',UI.attrs('aria-label','pr.zoomIn'))}
+    <button id="hl-pill" type="button" disabled aria-expanded="false"></button>
     <div class="row pdf-actions">
       <span id="page" class="meta"></span>
       <a class="push" target="_blank" rel="noopener" href="${esc(r.pdf_url)}" ${UI.attrs('aria-label','pr.openPDF')}>PDF ↗</a>
-      <a class="tone-btn" download href="${esc(r.download_url)}">${label('downloadPDF')}</a>
+      <a class="tone-btn" download href="${esc(r.download_url)}" ${UI.attrs('aria-label','pr.downloadPDF')}>
+        ${label('downloadPDF')}<svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor"
+          stroke-width="1.6" aria-hidden="true"><path d="M10 2v11m-4-4 4 4 4-4M3 13v4h14v-4"/></svg></a>
     </div></div>
     <div class="pdf-port" id="sheets">${label('loadingPDF')}</div>`;
   showPDF(r.pdf_url).catch(err=>toast(errorView(err)));
@@ -8804,8 +9750,7 @@ def cached_previews(paper, detail, selection):
     results = {}
     base = latex_diff._pages(pdf)
     for mode in ("preview", "redline"):
-        inputs = [mode, live, meta["current_rev"], names, MAIN_TEX]
-        key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+        key = pr_engine.preview_key(mode, live, meta["current_rev"], names, MAIN_TEX)
         path = pr_engine._safe(cache, f"{mode}_{key}.pdf")
         pr_engine._safe(cache, path.with_suffix(".json").name)
         info = pr_engine._cached(path)
@@ -8814,7 +9759,7 @@ def cached_previews(paper, detail, selection):
         count = info.get("pages") if mode == "preview" else results.get("preview", {}).get("pages")
         delta = count - base if count is not None and base is not None else None
         results[mode] = preview_result(meta["id"], dict(
-            info, ok=True, cached=True, pdf_path=str(path), mode=mode, base_pages=base, page_delta=delta,
+            pr_engine.public_preview(info), ok=True, cached=True, pdf_path=str(path), mode=mode, base_pages=base, page_delta=delta,
             page_limit=detail["page_limit"], rev=meta["current_rev"]))
     return results
 
@@ -8876,6 +9821,8 @@ def pr_action(pr_id, action, data, match):
             pr = pr_engine.create_pr(WORKSPACE, pr_root(), **args)
         return dict(ok=True, pr=pr, url=f"/prs/{pr['id']}")
     pair = WORKSPACE, pr_id
+    if action == "locate":
+        return pdf_location(data, pr_id)
     if action == "edit":
         rebuild = data.get("rebuild_preview")
         if rebuild not in (None, "preview", "redline"):
@@ -9014,11 +9961,62 @@ class UnifiedHandler(BaseHTTPRequestHandler):
         if path is None:
             return self._json(dict(info, exists=False), 422)
         if route == "/api/pdf/meta":
+            if info["mode"] == "clean":
+                info["highlight_revision"] = highlight_revision(path, info["ver"])
             return self._json({**get_pdf_meta(path, info.get("pages")), **info})
         headers = {}
         if query.get("download") == ["1"]:
             headers["Content-Disposition"] = f'attachment; filename="{filename}"'
         self._send_bytes(path.read_bytes(), "application/pdf", extra_headers=headers)
+
+    def _serve_highlights(self, pr_id=None):
+        try:
+            payload = None
+            if self.command == "POST":
+                if self.headers.get_content_type() != "application/json":
+                    return self._error(415, "Expected application/json")
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= MAX_ANNOTATION_BYTES:
+                    return self._error(413 if length > 0 else 400, "Invalid payload size")
+                payload = json.loads(self.rfile.read(length).decode())
+                guard = "expected_rev" if pr_id else "expected_pdf"
+                if not isinstance(payload, dict) or payload.keys() - {"highlights", "expected_etag", guard}:
+                    raise ValueError("Invalid highlights payload")
+                expected = self.headers.get("If-Match", payload.get("expected_etag"))
+                if expected is None:
+                    return self._error(428, "If-Match or expected_etag is required")
+                if not isinstance(expected, str) or expected != payload.get("expected_etag", expected):
+                    raise ValueError("Invalid or inconsistent ETag")
+                value = payload.get(guard)
+                if guard in payload and type(value) is not (int if pr_id else str):
+                    raise ValueError("Invalid PDF revision")
+                items = payload.get("highlights")
+            if pr_id:
+                if payload is None:
+                    result = pr_engine.get_pr_highlights(WORKSPACE, pr_id)
+                else:
+                    result = pr_engine.save_pr_highlights(WORKSPACE, pr_id, items, expected, value)
+            else:
+                root = Path(WORKSPACE).resolve()
+                path = pr_engine._safe(root, "pdf_highlights.json")
+                with latex_diff._locked(root):
+                    if payload is None:
+                        result = pr_engine._highlights(path)
+                    else:
+                        if value is not None:
+                            version = value.split(":", 1)[0]
+                            pdf = selected_pdf({"ver": [version]})[0]
+                            if value != highlight_revision(pdf, version):
+                                return self._error(409, "Stale PDF")
+                        result = pr_engine._save_highlights(path, items, expected)
+            headers = {"ETag": result["etag"]} if "etag" in result else None
+            return self._json(result, result.get("status", 200), headers)
+        except FileNotFoundError:
+            return self._error(404, "Unknown proposal or PDF")
+        except (ValueError, RecursionError) as exc:
+            return self._error(400, str(exc))
+        except (OSError, RuntimeError) as exc:
+            return self._error(500, str(exc))
 
     def _serve_pr(self, parsed):
         try:
@@ -9033,6 +10031,8 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             if not route:
                 return self._error(404, "Unknown proposal route")
             pr_id, action = route.groups()
+            if action == "highlights":
+                return self._serve_highlights(pr_id)
             query = parse_qs(parsed.query, keep_blank_values=True, errors="strict")
             if self.command == "POST":
                 length = int(self.headers.get("Content-Length", "0"))
@@ -9097,6 +10097,8 @@ class UnifiedHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
         language = self.headers.get("Accept-Language")
 
+        if parsed.path == "/api/pdf/highlights":
+            return self._serve_highlights()
         if parsed.path in SOURCE_ROUTES:
             key = SOURCE_ROUTES[parsed.path]
             try:
@@ -9167,6 +10169,8 @@ class UnifiedHandler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/prs"):
             return self._serve_pr(urlsplit(self.path))
         route = urlparse(self.path).path
+        if route == "/api/pdf/highlights":
+            return self._serve_highlights()
         if route in ("/api/en/snapshot", "/api/pdf/redline") and not has_source():
             return self._error(409, "Configure --paper-dir to use LaTeX tools")
         if route == "/api/pdf/rebuild":
@@ -9187,7 +10191,7 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             except (OSError, ValueError) as exc:
                 return self._error(400, str(exc))
         if (route not in ANNOTATION_FILES and route not in EDIT_ROUTES
-                and route not in ("/api/md/snapshot", "/api/en/snapshot", "/api/pdf/redline")):
+                and route not in ("/api/md/snapshot", "/api/en/snapshot", "/api/pdf/redline", "/api/pdf/locate")):
             return self._error(404, "Unknown endpoint")
         if self.headers.get_content_type() != "application/json":
             return self._error(415, "Expected application/json")
@@ -9198,6 +10202,8 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
             if route not in ANNOTATION_FILES and not isinstance(payload, dict):
                 raise ValueError("Expected a JSON object")
+            if route == "/api/pdf/locate":
+                return self._json(pdf_location(payload))
             if route in EDIT_ROUTES:
                 expected = self.headers.get("If-Match") or payload.get("expected_etag")
                 if not expected:

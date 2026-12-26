@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import unicodedata
 from bisect import bisect_right
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -40,7 +41,7 @@ from typing import NamedTuple
 
 __all__ = [
     "list_en_versions", "snapshot_en_version", "get_en_version_dir",
-    "build_redline_pdf", "build_en_section_diff", "section_files", "section_blocks",
+    "build_redline_pdf", "build_en_section_diff", "section_files", "section_blocks", "locate_pdf_source",
 ]
 
 _LOCKS = {}
@@ -254,7 +255,7 @@ _BUILD_OUTPUTS = {".aux", ".log", ".blg", ".bbl", ".out", ".toc", ".fls", ".fdb_
 
 
 def _is_output(path):
-    return path.suffix.lower() in _BUILD_OUTPUTS or path.name.endswith((".synctex.gz", ".run.xml"))
+    return path.suffix.lower() in _BUILD_OUTPUTS or path.name.lower().endswith((".synctex.gz", ".run.xml"))
 
 
 def _assets(paper, workspace, main_tex):
@@ -262,7 +263,7 @@ def _assets(paper, workspace, main_tex):
     for path in sorted(paper.iterdir()):
         if path.name.startswith(".") or path.resolve() == workspace:
             continue
-        if workspace == paper and path.name in ("en_versions", "en_diffs", "versions"):
+        if workspace == paper and path.name in ("en_versions", "en_diffs", "live_synctex", "versions"):
             continue
         if path.name in ("main.pdf", Path(main_tex).with_suffix(".pdf").name):
             continue
@@ -360,8 +361,16 @@ def compile_pdf(directory, main_tex):
     """Build in a disposable directory. Invoke BibTeX only when requested by the document."""
     job = Path(main_tex).stem
     latex = ["pdflatex", "-no-shell-escape", "-file-line-error", "-halt-on-error",
-             "-interaction=nonstopmode", main_tex]
-    _run(latex, directory)
+             "-interaction=nonstopmode", "-synctex=1", main_tex]
+    try:
+        _run(latex, directory)
+    except subprocess.CalledProcessError as exc:
+        # Some wrappers reject optional engine switches. Never retry a TeX error.
+        diagnostics = f"{exc.stdout} {exc.stderr}"
+        if not re.search(r"(?i)(unknown|unrecognized|unsupported|invalid).*synctex", diagnostics):
+            raise
+        latex.remove("-synctex=1")
+        _run(latex, directory)
     aux = directory / f"{job}.aux"
     if aux.exists() and b"\\bibdata{" in aux.read_bytes():
         _run(["bibtex", job], directory)
@@ -372,6 +381,21 @@ def compile_pdf(directory, main_tex):
         if result.read(5) != b"%PDF-":
             raise ValueError("pdflatex did not produce a PDF")
     return pdf, log
+
+
+def publish_synctex(built, dest, info):
+    """Publish the companion atomically, even across filesystems. Keep paths private."""
+    source = built.with_suffix(".synctex.gz")
+    target = dest.with_suffix(".synctex.gz")
+    if source.is_file() and not source.is_symlink():
+        with tempfile.TemporaryDirectory(dir=target.parent) as scratch:
+            staged = Path(scratch) / target.name
+            shutil.copyfile(source, staged)
+            info.update(synctex_root=str(built.parent.resolve()),
+                        synctex_sha256=hashlib.sha256(staged.read_bytes()).hexdigest())
+            staged.replace(target)
+    else:
+        target.unlink(missing_ok=True)
 
 
 def rebuild_pdf(workspace, paper_dir, main_tex, pdf_path):
@@ -390,6 +414,16 @@ def rebuild_pdf(workspace, paper_dir, main_tex, pdf_path):
         pdf, log = compile_pdf(tmp, main_tex)
         if _sources(paper, main_tex)[0] != files:
             raise ValueError("Sources changed during compilation. Retry the build.")
+        # The CLI needs the companion basename only. Keep a single hash-checked
+        # pair in the workspace, never overwrite an external developer's SyncTeX.
+        cache = Path(workspace).resolve() / "live_synctex"
+        if cache.resolve() != cache:
+            raise ValueError("Unsafe SyncTeX cache")
+        cache.mkdir(parents=True, exist_ok=True)
+        info = dict(pdf_sha256=hashlib.sha256(pdf.read_bytes()).hexdigest(),
+                    sources=_hashes(files))
+        publish_synctex(pdf, cache / "live.pdf", info)
+        _write_json(cache / "live.json", info)
         pdf.replace(pdf_path)
     return log
 
@@ -804,6 +838,128 @@ def _join(tokens):
 
 def _html(parts):
     return "".join(p if isinstance(p, str) else _join(p) for p in parts)
+
+
+# PDF reverse search ---------------------------------------------------------
+
+def _sync_input(value, root, paper):
+    """Map only exact project-relative paths, never a basename or suffix guess."""
+    path = Path(value)
+    if ".." in path.parts or path.suffix != ".tex" or "\\" in value:
+        return None
+    paper = paper.resolve()
+    if path.is_absolute():
+        # Resolve aliases in the root only. Never follow a link below it.
+        roots = (Path(root).resolve(), paper)
+        parent = next((p for p in path.parents if p in roots), None)
+        if parent is None:
+            parent = next((p for p in reversed(path.parents) if p.resolve() in roots), None)
+        if parent is None:
+            return None
+        path = path.relative_to(parent)
+    live = paper / path
+    if live.resolve() == live and not any(p.startswith(".") for p in path.parts):
+        return path.as_posix()
+    return None
+
+
+def reverse_sync(pdf, info, paper, page, x, y):
+    if not pdf or not shutil.which("synctex"):
+        return None
+    try:
+        companion = pdf.with_suffix(".synctex.gz")
+        if companion.resolve() != companion or not companion.is_file():
+            return None
+        if info and info.get("synctex_sha256") != hashlib.sha256(companion.read_bytes()).hexdigest():
+            return None
+        result = subprocess.run(["synctex", "edit", "-o", f"{page}:{x:.4f}:{y:.4f}:{pdf}"],
+                                cwd=paper, capture_output=True, check=True, timeout=5,
+                                encoding="utf-8", errors="replace")
+        match = re.search(r"^Input:(.+)\nLine:(\d+)\s*$", result.stdout, re.M)
+        if match:
+            name = _sync_input(match[1], info.get("synctex_root", paper), paper)
+            if name:
+                return name, int(match[2])
+    except (ValueError, TypeError, RuntimeError, OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _pdf_text(value):
+    # PDF runs can split at arbitrary font changes and soft line breaks.
+    text = unicodedata.normalize("NFKC", value).casefold()
+    text = re.sub(r"[-‐]\s*\n\s*", "", text)
+    text = re.sub("[-‐‑‒–—−]+", "-", text)
+    return re.sub(r"[\s\u00ad\u200b]+", "", text.translate(str.maketrans("‘’“”", "''\"\"")))
+
+
+def _match_score(quote, context, text, word=""):
+    if not quote or not text:
+        return None
+    if quote in text:
+        direct = len(quote)
+    else:
+        # Font substitutions, citations and latexdiff can split a phrase.
+        match = difflib.SequenceMatcher(None, quote, text, autojunk=False).find_longest_match()
+        direct = match.size
+        if (word and word not in text) or direct < max(6, len(quote) * .65):
+            return None
+    overlap = 0
+    if context:
+        match = difflib.SequenceMatcher(None, context, text, autojunk=False).find_longest_match()
+        overlap = match.size
+    if direct < 3 and overlap < 6:
+        return None
+    return direct, overlap
+
+
+def locate_pdf_source(paper, main_tex, sources, *, page, x, y, quote="", context="", word="",
+                      pdf=None, info=None, skip_sync=(), section=None):
+    """Return a literal block of the edit target, never offsets into a flattened PDF."""
+    blocks = {n: list(section_blocks(text, n == main_tex)) for n, text in sources.items()}
+    refs = _References(_references(blocks.values()), _macros(sources.get(main_tex, "")))
+
+    def payload(name, i, block, method):
+        return dict(file=name, section_id=section_id(name), block_index=i, **block.span(),
+                    start=block.raw_start, end=block.raw_end, raw_text=block.raw, kind=block.kind,
+                    expected_block_text=block.raw, content=sources[name], method=method,
+                    refs=refs.labels, macros=refs.macros)
+
+    def plain(block):
+        markup = _html(_parts(block, refs))
+        return _pdf_text(html.unescape(re.sub("<[^>]*>", "", markup)))
+
+    needle, around, word = map(_pdf_text, (quote, context, word))
+    hit = reverse_sync(pdf, info or {}, paper, page, x, y)
+    if hit and hit[0] not in skip_sync:
+        name, line = hit
+        candidates = [(i, b) for i, b in enumerate(blocks.get(name, ()))
+                      if b.start_line <= line <= b.end_line]
+        # A macro call or shared line may not identify a unique editable block.
+        if needle:
+            candidates = [(i, b) for i, b in candidates
+                          if needle in (text := plain(b)) or _match_score(needle, around, text, word)]
+        if len(candidates) == 1:
+            return payload(name, *candidates[0], "synctex")
+    if not needle:
+        return None
+    best = winner = None
+    heading = _pdf_text(re.sub(r"^\s*\d+(?:\.\d+)*\.?\s*", "", section or ""))
+    for name, group in blocks.items():
+        preferred = section == section_id(name)
+        for i, block in enumerate(group):
+            text = plain(block)
+            if heading and block.kind.endswith("section") and section != section_id(name):
+                preferred = text == heading
+            score = _match_score(needle, around, text, word)
+            if not score:
+                continue
+            score += (preferred,)
+            if best is None or score > best:
+                best, winner = score, (name, i, block)
+            elif score == best:
+                winner = None
+    return payload(*winner, "text_match") if winner else None
 
 
 def _mark(value, tag):

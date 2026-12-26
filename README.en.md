@@ -184,9 +184,13 @@ The loopback JSON API accepts `POST /api/prs` with a title and files map. Read `
 
 Read `GET /api/prs/<id>/source?file=<path>` for the candidate text, revision and SHA-256. Send `file`, `expected_rev`, `expected_etag`, `mode` and `content` to `POST /api/prs/<id>/edit`. Use `file` for complete text, `block` with the returned half-open Unicode character offsets `start` and `end`, or `resolve_conflict` with `expected_live_sha256`. Optional fields include `note` and `rebuild_preview` (`redline` or `preview`). Check `preview.ok` separately from the save result. On HTTP 409 or 412 compare the latest source before retrying.
 
-For isolated end-to-end checks with Chrome, Node, TeX Live, `latexdiff` and `pdfinfo` installed, run `uv run --with playwright tests/i18n_browser.py`, `uv run --with playwright tests/pr_workflow_browser.py` and `uv run --with playwright tests/pr_edit_browser.py`. Each test uses temporary files and shuts down its own server.
+For isolated end-to-end checks with Chrome, Node, TeX Live, `latexdiff` and `pdfinfo` installed, run `uv run --with playwright tests/i18n_browser.py`, `uv run --with playwright tests/pr_workflow_browser.py`, `uv run --with playwright tests/pr_edit_browser.py`, `uv run --with playwright tests/pdf_edit_browser.py` and `uv run --with playwright tests/pdf_highlights_browser.py`. Each test uses temporary files and shuts down its own server.
 
 ### Edit the live manuscript
+
+Select text in `/pdf` or a PR’s Preview or Redline PDF and click **Highlight**, then use **Highlights N** to jump, remove marks or copy the remaining list. After a rebuild, the live PDF and full PR preview keep unchanged text highlighted across line and page breaks and clear edited or deleted passages automatically.
+
+Double-click text in `/pdf` or an active PR’s **Preview PDF** or **Redline PDF**. On mobile, select text and tap **Edit**. Clean PDFs use SyncTeX when available. Redlines and PDFs without a current map use text matching. In the **Visual** editor, press **⌘/Ctrl+Enter** to save and rebuild at the same page, zoom and scroll position. Live edits sync the latest snapshot. Earlier snapshots are read-only. PR edits create a sandbox revision and can add a previously untouched section to the proposal.
 
 On `/en` and active PRs, ordinary LaTeX paragraphs open in **Visual** by default. Type `15%` as written. The editor escapes special characters and keeps citations, references, math and macros in locked chips. Double-click a chip to select its LaTeX in **Source**. The editor remembers your mode. Complex blocks and whole files open as source.
 

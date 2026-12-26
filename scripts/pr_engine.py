@@ -32,13 +32,15 @@ else:
 __all__ = [
     "create_pr", "update_pr", "get_pr", "list_prs", "check_pr_conflicts", "get_pr_source", "edit_pr",
     "get_pr_detail", "build_pr_pdf", "merge_pr", "close_pr", "reopen_pr",
+    "get_pr_highlights", "save_pr_highlights",
     "request_changes_pr", "get_pr_comments", "save_pr_comments", "export_review_feedback",
 ]
 
 _ACTIVE = ("open", "changes_requested")
 _MD = (".md", ".markdown")
 _TEX = (".tex", ".bib", ".sty", ".cls")
-_STORAGE = {"prs", "versions", "en_versions", "en_diffs", "review_config.json"}
+_STORAGE = {"prs", "versions", "en_versions", "en_diffs", "live_synctex", "review_config.json",
+            "pdf_highlights.json"}
 
 
 def _server():
@@ -309,7 +311,7 @@ def _submit(root, paper_dir, folder, meta, files, note, *, rebase=None, manual_f
         for name, base in rebase.items():
             _publish(undo, _safe(folder, "base/" + name), _bytes(base))
         for name, (base, head) in pairs.items():
-            if name not in seen:
+            if name not in seen and name not in rebase:
                 _publish(undo, _safe(folder, "base/" + name), _bytes(base))
             _publish(undo, _safe(folder, "head/" + name), _bytes(head))
             _publish(undo, _safe(snapshot, name), _bytes(head))
@@ -325,7 +327,7 @@ def _submit(root, paper_dir, folder, meta, files, note, *, rebase=None, manual_f
             # Invalidate even bookmarked URLs. Builders publish under this same
             # store lock after rechecking the revision, never during compilation.
             for path in _safe(folder, "preview").glob("*"):
-                if re.fullmatch(r"(?:redline|preview)_[0-9a-f]{64}\.(?:pdf|json)", path.name):
+                if re.fullmatch(r"(?:redline|preview)_[0-9a-f]{64}\.(?:pdf|json|synctex\.gz)", path.name):
                     path.unlink(missing_ok=True)
         undo.pop_all()
     return meta
@@ -493,16 +495,29 @@ def _edit_blocks(name, text):
                        start_line=block["start_line"], end_line=block["end_line"])
 
 
+def _edit_versions(folder, meta, paper, name):
+    info = meta["files"].get(name)
+    if not info and (meta["status"] not in _ACTIVE or not name.endswith(".tex")):
+        raise ValueError("File is outside the proposal")
+    live = _text(_optional(_live(paper, name, folder.parent.parent)))
+    if info:
+        base, head = _versions(folder, info)
+    elif live is not None:
+        # First edit of a paragraph outside the proposal. Pin this exact live
+        # version as both the candidate and the prospective merge base.
+        base = head = live
+        info = dict(kind="latex", action="modify", pr_sha256=_sha(live.encode()))
+    else:
+        raise ValueError("File is outside the proposal")
+    return info, base, head, live
+
+
 def get_pr_source(workspace, paper_dir, pr_id, file):
     """Read literal candidate text, never the auto-merged review rendering."""
     name = _proposal_path(file)
     with _store(workspace) as root:
         folder, meta = _load(root, pr_id)
-        info = meta["files"].get(name)
-        if not info:
-            raise ValueError("File is outside the proposal")
-        base, head = _versions(folder, info)
-        live = _text(_optional(_live(Path(paper_dir).resolve(), name, root.parent)))
+        info, base, head, live = _edit_versions(folder, meta, Path(paper_dir).resolve(), name)
         active = meta["status"] in _ACTIVE
         state = _candidate(base, live, head) if active else {"status": "historical"}
         text = head or ""
@@ -544,9 +559,12 @@ def edit_pr(workspace, paper_dir, pr_id, *, file, expected_rev, expected_etag, m
             return conflict("Proposal is no longer active", 409)
         if expected_rev != revision:
             return conflict("Proposal revision changed")
-        if not info or info["action"] == "delete":
+        new_file = not info
+        if new_file and mode == "resolve_conflict":
+            raise ValueError("Expected a conflicted file in this proposal")
+        info, base, head, live = _edit_versions(folder, meta, paper, name)
+        if head is None:
             raise ValueError("Expected a non-deleted file in this proposal")
-        base, head = _versions(folder, info)
         if expected_etag != info["pr_sha256"]:
             return conflict("Candidate text changed")
         if mode == "block":
@@ -556,7 +574,12 @@ def edit_pr(workspace, paper_dir, pr_id, *, file, expected_rev, expected_etag, m
             content = head[:start] + content + head[end:]
         path = _live(paper, name, root.parent)
         with _server().source_lock(path):
-            rebase = {}
+            rebase = {name: live} if new_file else {}
+            if mode != "resolve_conflict" and expected_live_sha256 is not ...:
+                if _sha(_bytes(live)) != expected_live_sha256 or _optional(path) != _bytes(live):
+                    return conflict("Live file changed")
+                if _candidate(base, live, head)["status"] == "conflict":
+                    return conflict("Resolve the conflict before editing", 409)
             if mode == "resolve_conflict":
                 live = _optional(path)
                 if expected_live_sha256 != _sha(live):
@@ -758,9 +781,71 @@ def _cached(pdf):
     return None
 
 
+def public_preview(info):
+    return {k: v for k, v in info.items() if not k.startswith("synctex_") and k != "selection"}
+
+
 def _refused(report):
     return dict(ok=False, status=409, error="Resolve selected conflicts first",
                 conflicts=report["conflicts"])
+
+
+def preview_key(mode, live, rev, names, main_tex):
+    return _sha(json.dumps([mode, live, rev, names, main_tex], sort_keys=True).encode())
+
+
+def locate_pr(workspace, paper, pr_id, main_tex, pdf, mode, filename, point):
+    """Freeze candidate texts under the store lock. Never compile during a lookup."""
+    with _store(workspace) as root:
+        folder, meta = _load(root, pr_id)
+        if meta["status"] not in _ACTIVE:
+            return "readonly"
+        rev = meta["current_rev"]
+        cache = _safe(folder, "preview")
+        preview = info = None
+        sources, conflicts, skip, hashes = {}, {}, set(), {}
+        inputs = dict(_sources(paper, root.parent, main_tex, pdf))
+        if mode == "preview":
+            live = {n: _sha(p.read_bytes()) for n, p in inputs.items()}
+            if not filename:
+                key = preview_key(mode, live, rev, list(meta["files"]), main_tex)
+                filename = f"preview_{key}.pdf"
+            path = _safe(cache, filename)
+            _safe(cache, path.with_suffix(".json").name)
+            info = _cached(path)
+            if info:
+                selected = info.get("selection", list(meta["files"]))
+                key = preview_key(mode, live, rev, selected, main_tex)
+                if filename == f"preview_{key}.pdf":
+                    preview = path
+                skip.update(meta["files"].keys() - set(selected))
+        for name in sorted(inputs.keys() | meta["files"].keys()):
+            if not name.endswith(".tex") or any(p.startswith(".") for p in Path(name).parts):
+                continue
+            try:
+                _, base, head, current = _edit_versions(folder, meta, paper, name)
+            except ValueError:
+                if name in meta["files"]:
+                    raise
+                continue  # Unrelated non-text assets with a .tex suffix.
+            if name in meta["files"]:
+                state = _candidate(base, current, head)
+                if state["status"] == "conflict":
+                    conflicts[name] = current or ""
+                if state.get("merged_text") != head:
+                    skip.add(name)  # The sandbox may have inserted live lines.
+            if head is None:
+                continue
+            sources[name] = head
+            hashes[name] = _sha(_bytes(current))
+    hit = latex.locate_pdf_source(paper, main_tex, sources, pdf=preview, info=info, skip_sync=skip, **point)
+    if not hit:
+        if conflicts and latex.locate_pdf_source(paper, main_tex, conflicts, **point):
+            return "conflict"
+        return "not_found"
+    if hit["file"] in conflicts:
+        return "conflict"
+    return dict(hit, rev=rev, etag=_sha(hit["content"].encode()), live_sha256=hashes[hit["file"]])
 
 
 def build_pr_pdf(workspace, paper_dir, pr_id, mode="redline", selected_files=None, force=False,
@@ -786,10 +871,9 @@ def build_pr_pdf(workspace, paper_dir, pr_id, mode="redline", selected_files=Non
             live = _hash_sources(paper, ws, main_tex, pdf)
             if any(live.get(n) != _sha(_bytes(texts[n][1])) for n in names):
                 return dict(result, status=409, error="Live sources changed. Retry the build.")
-            inputs = [live, meta["current_rev"], names, main_tex]
 
         def output(kind):
-            digest = _sha(json.dumps([kind, *inputs], sort_keys=True).encode())
+            digest = preview_key(kind, live, meta["current_rev"], names, main_tex)
             return _safe(cache, f"{kind}_{digest}.pdf")
 
         # Slow builds only hold the per-proposal cache lock.
@@ -844,6 +928,9 @@ def build_pr_pdf(workspace, paper_dir, pr_id, mode="redline", selected_files=Non
                         _hash_sources(paper, ws, main_tex, pdf) != live):
                     return dict(result, status=409, error="Inputs changed. Retry the build.")
                 if not result["cached"]:
+                    if mode == "preview":
+                        latex.publish_synctex(built, dest, info)
+                    info["selection"] = names
                     os.replace(built, dest)
                     latex._write_json(dest.with_suffix(".json"), info)
                 mtime = dest.stat().st_mtime
@@ -851,7 +938,7 @@ def build_pr_pdf(workspace, paper_dir, pr_id, mode="redline", selected_files=Non
             preview = info if mode == "preview" else _cached(output("preview"))
             count = preview["pages"] if preview else None
             delta = count - base_pages if count is not None and base_pages is not None else None
-            result.update(info, ok=True, available=True, pdf_path=str(dest), mtime=mtime,
+            result.update(public_preview(info), ok=True, available=True, pdf_path=str(dest), mtime=mtime,
                           base_pages=base_pages, page_delta=delta, rev=meta["current_rev"])
             if mode == "redline":
                 result.update(redline_pages=info["pages"], preview_pages=count)
@@ -1073,6 +1160,65 @@ def reopen_pr(workspace, pr_id):
 
 def request_changes_pr(workspace, pr_id, note=""):
     return _transition(workspace, pr_id, _ACTIVE, "changes_requested", note)
+
+
+def _validate_highlights(items):
+    limits = dict(id=96, quote=16384, prefix=60, suffix=60, section=512,
+                  pdf_fingerprint=512, created_at=40)
+    keys = {*limits, "page"}
+    if not isinstance(items, list) or len(items) > 5000:
+        raise ValueError("Expected an array of up to 5000 highlights")
+    ids = set()
+    for h in items:
+        if not isinstance(h, dict) or set(h) not in (keys, keys - {"section"}):
+            raise ValueError("Invalid highlight fields")
+        if type(h["page"]) is not int or not 1 <= h["page"] <= 1000000:
+            raise ValueError("Invalid highlight page")
+        for key, limit in limits.items():
+            text = h.get(key, "")
+            if _text(text) is None or len(text) > limit:
+                raise ValueError(f"Invalid highlight {key}")
+        if not re.fullmatch(r"hl_[a-zA-Z0-9_-]+", h["id"]) or h["id"] in ids:
+            raise ValueError("Invalid or duplicate highlight ID")
+        ids.add(h["id"])
+        if not h["quote"].strip() or not h["pdf_fingerprint"].strip():
+            raise ValueError("Empty highlight text or fingerprint")
+        stamp = h["created_at"]
+        if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)", stamp):
+            raise ValueError("Expected UTC timestamp")
+        datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+
+
+def _highlights(path):
+    data = _server().read_notes(path)
+    items = json.loads(data)
+    _validate_highlights(items)
+    return dict(ok=True, highlights=items, etag=_server().etag(data))
+
+
+def _save_highlights(path, items, expected_etag):
+    current = _highlights(path)
+    if expected_etag != current["etag"]:
+        return dict(current, ok=False, status=412, error="Highlights changed. Reload highlights.")
+    _validate_highlights(items)
+    data = _json(items)
+    if len(data) > _server().MAX_ANNOTATION_BYTES:
+        raise ValueError("Highlights exceed storage limit")
+    _server().atomic_save(path, data)
+    return dict(ok=True, highlights=items, etag=_server().etag(data))
+
+
+def get_pr_highlights(workspace, pr_id):
+    with _store(workspace) as root:
+        return _highlights(_safe(_load(root, pr_id)[0], "highlights.json"))
+
+
+def save_pr_highlights(workspace, pr_id, highlights, expected_etag, expected_rev=None):
+    with _store(workspace) as root:
+        folder, meta = _load(root, pr_id)
+        if expected_rev is not None and (meta["current_rev"] != expected_rev or meta["status"] not in _ACTIVE):
+            return dict(ok=False, status=409, error="Stale preview")
+        return _save_highlights(_safe(folder, "highlights.json"), highlights, expected_etag)
 
 
 def _comments(folder):

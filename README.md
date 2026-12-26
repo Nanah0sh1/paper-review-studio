@@ -233,6 +233,10 @@ python3 scripts/submit_pr.py \
 
 双击段落文字直接原位编辑，也可以点 **「编辑」**。并排模式保留左侧原文，拖选文字仍可批注。要编辑整个文件，请点 **「编辑整章」**（`/`）或 **「编辑整节 .tex」**（`/en`）。
 
+在 `/pdf` 或 PR 的预览和红线 PDF 中选中文字，点 **标黄**，即可用工具栏中的 **标黄 N** 跳转、移除或复制剩余列表。重编工作稿或完整 PR 预览后，未改的文字即使换行、换页也会保留标黄，已修改或删除的文字会自动取消标黄，历史快照和红线视图不会触发自动清除。
+
+在 `/pdf` 或进行中的 PR **预览 PDF / 红线 PDF** 里双击文字，或在手机上选中文字后点 **编辑此段**。工作稿和预览优先用 SyncTeX 定位，缺少映射时和红线视图中按文字匹配。在弹出的 **可视化** 编辑器里按 **⌘/Ctrl+Enter** 保存并重编，保留页码、缩放和滚动位置。工作稿与最新快照同步，历史快照只读。PR 内的编辑只生成新修订，可将此前未改过的章节加入 PR。
+
 在 `/en` 和可编辑的 PR 中，普通 LaTeX 段落默认用 **可视化** 模式。直接输入 `15%` 即可，保存时会自动转义。引用、交叉引用、行内公式和宏显示为锁定的标签，双击标签可切到 **源码** 并选中原文。编辑器会记住模式偏好。复杂结构和整文件始终用源码编辑。
 
 - `⌘/Ctrl+Enter` 保存，`Esc` 取消；在 `/en` 中按 `Shift+⌘/Ctrl+Enter` 可 **保存并重编 PDF**（编译失败时保留已保存源码与上一版可用 PDF，并在编辑器内展示日志）。
@@ -259,6 +263,8 @@ uv run --with playwright tests/pr_edit_browser.py
 uv run --with playwright tests/pr_position_browser.py
 uv run --with playwright tests/reading_position_browser.py
 uv run --with playwright tests/pdf_panning_browser.py
+uv run --with playwright tests/pdf_edit_browser.py
+uv run --with playwright tests/pdf_highlights_browser.py
 ```
 
 ---
