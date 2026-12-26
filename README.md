@@ -1,121 +1,124 @@
 # Paper Review Studio
 
-**English** | [简体中文](./README.zh-CN.md)
+**简体中文** | [English](./README.en.md)
 
-Paper Review Studio is a local workspace for reviewing academic papers with AI agents. Compare Markdown and LaTeX drafts word by word, annotate PDFs and review proposed edits before they reach the manuscript.
+Paper Review Studio 是一个本地论文审阅工作台。和智能体一起改稿时，你可以逐词对照 Markdown 和 LaTeX 稿件，在 PDF 上做批注，也可以先审阅改稿提案，再决定哪些改动写入原稿。
 
-Use it as an agent skill or run the four views (**Markdown · LaTeX · PDF · PRs**) in a desktop or mobile browser. KaTeX and PDF.js work offline. The interface supports English and Simplified Chinese.
+既可以把它装成 Agent Skill，也可以直接在电脑或手机浏览器里使用 **Markdown、LaTeX、PDF、PRs** 四个视图。KaTeX 和 PDF.js 支持离线使用，界面可在中文和英文之间切换。
 
-## Recommended Workflow
+## 推荐工作流
 
-Keep **Agent Chat** and **Paper Review Studio** side by side: iterate on arguments and wording in chat, and inspect the actual diff, context and PDF layout in the browser.
+把 **智能体对话** 和 **Paper Review Studio** 并排打开：在对话里讨论和改稿，在浏览器里可视化看逐词 Diff、检查排版并决定是否合入。
 
-**PRs are opt-in.** Agents create or update a PR only when you explicitly ask, and merging always requires your confirmation.
+**PR 为显式触发（Opt-in）。** 只有在你明确要求时，智能体才会新建或更新 PR；合并始终由你确认。
 
-### Polish a paper in one PR
+### 用同一个 PR 持续精修
 
 ```mermaid
 flowchart TD
-  A["Discuss edits in agent chat"] -->|"Request a PR"| B["Review diff in Studio"]
-  B -->|"Refine wording or leave notes"| C["Iterate in chat or edit in place"]
-  C -->|"Update the same PR"| B
-  B -->|"Text settled"| D["Check Redline and Preview PDFs"]
-  D -->|"Approve"| E["Merge once"]
+  A["在智能体对话里讨论并改稿"] -->|"明确要求提 PR"| B["在 Studio 里看逐词 Diff"]
+  B -->|"微调措辞或留批注"| C["回对话继续改或双击原位改"]
+  C -->|"更新同一个 PR"| B
+  B -->|"文字定稿"| D["检查沙盒红线 PDF 与预览 PDF"]
+  D -->|"确认合入"| E["一次安全合并"]
 ```
 
-1. **[Open one PR](#review-an-agent-proposal).** Ask your agent to submit agreed edits as a Studio PR without touching `paper/`. Keep the returned link open (e.g., `/prs/pr-001`) across revisions instead of creating a new snapshot for every small pass.
-2. **Read changes in context.** In **Files Changed**, press `[` and `]` to step through the word-level diff, or switch to **Source** for line numbers, citations and equations.
-3. **Refine in chat or directly in the PR.**
-   - Discuss larger rewrites in chat and ask the agent to update the same PR, then refresh the tab (your reading position stays put).
-   - For small wording fixes, double-click any paragraph **inside the PR** to edit in place—LaTeX opens in **Visual** mode by default so ordinary text like `15%` escapes automatically while citations, references and math stay locked as chips.
-   - For batched feedback, leave inline notes, click **Request Changes → Copy feedback**, and paste it back into chat.
-4. **Verify layout and merge once.** For LaTeX projects, build **Redline PDF** and **Preview PDF** in the PR sandbox to check page limits, overflow and unresolved references. Confirm the selected files and click **Merge** (three-way merge preserves non-overlapping live edits, and compile failures roll back automatically).
+1. **[提交一条 PR](#审阅-agent-提交的改稿-pr)。** 在对话里要求智能体将改稿提交为 Studio PR 且不改动 `paper/`。后续多轮修订都复用这同一个审阅链接（如 `/prs/pr-001`），无需每改一次就保存一份原稿快照。
+2. **连着上下文看 Diff。** 在 **文件变更** 中按 `[` 和 `]` 逐处查看词级对比，需要核对行号、引文或公式时切到 **源码对比**。
+3. **对话迭代或网页直接手改。**
+   - 较大改写直接在对话里让智能体更新同一个 PR，然后刷新原标签页验收（阅读位置会自动保持）。
+   - 只差几个词时，直接在 **PR 里双击段落原位编辑**——LaTeX 默认进入 **可视化** 模式，输入 `15%` 自动转义，引用、交叉引用与公式锁定为芯片不怕误坏。
+   - 攒了多条意见时，可逐行添加批注，点 **退回修改 → 复制反馈** 贴回对话让智能体推新修订。
+4. **核对排版，一次合并。** LaTeX 稿件在 PR 沙盒中构建 **红线 PDF** 与 **预览 PDF**，核对页数限制、溢行和引用完整性。确认勾选的文件后点 **合并进原稿**（支持三方合并保留非重叠改动，编译失败自动回滚）。
 
-### Edit a live draft directly
+### 直接改初稿
 
-For an early draft, save a snapshot and ask the agent to edit the live files. Compare the snapshot with `live` in Markdown (`/`) or LaTeX (`/en`). Check the rebuilt PDF at `/pdf` and bring open notes back to chat. **Saving on `/` or `/en` updates both the live file and the latest snapshot.** Take a fresh snapshot before a web edit if you want to preserve the previous one.
+写初稿时，可以先保存快照，再让智能体直接改稿。到 Markdown（`/`）或 LaTeX（`/en`）对照快照和 `live`，在 `/pdf` 检查重新编译的 PDF，把未解决的批注带回对话。 **在 `/` 或 `/en` 双击段落并保存，会同时更新原稿和最新快照。** 要保留上一版，先另存一份快照再改。
 
-## What's new in v2
+## 核心特性
 
-- **Markdown · `/`** — Compare arbitrary versions from a sticky toolbar. Step through changes with `[` and `]`, search with `⌘K`, `Ctrl+K` or `/`, and keep your place across side-by-side, inline and clean reading modes. Wide tables scroll horizontally, pin the first column and can stack at full width.
-- **LaTeX · `/en`** — Review sections in manuscript order, switch between formatted text and Raw LaTeX, inspect formulas with offline KaTeX and save snapshots. The viewer recognizes simple zero-argument preamble macros.
-- **PDF · `/pdf`** — Compare clean and `latexdiff` redline PDFs. Offline PDF.js renders HiDPI pages with selectable text. Highlight text across two columns, Shift-drag a region, Shift-click a pin or attach a page note. Margin cards follow the selected version. The drawer keeps notes from all versions.
-- **PRs · `/prs`** — [Review explicitly requested proposals](#review-an-agent-proposal), return inline feedback and merge selected files.
-- **Annotations** — Edit, resolve, reopen, filter and copy notes as Markdown. Each view uses its own workspace file (`user_annotations.json`, `en_annotations.json`, `pdf_annotations.json`). Atomic saves and ETags protect concurrent edits. A stale save gets HTTP 412 so you can review the latest notes before retrying.
-- **Review workflow** — [SKILL.md](./SKILL.md) and the [review prompts](./references/review-prompts.md) cover parallel section review, annotation triage, claim strength, venue style and independent second opinions.
+- **Markdown 视图 · `/`** — 顶部单行吸顶工具栏，支持任意两个快照版本（`v1`–`vN` / `live`）对比；`[` / `]` 逐处跳转变更，`⌘K` / `Ctrl+K` / `/` 全文搜索；并排、行内、纯净阅读三种模式无缝切换并自动保持阅读位置；宽表格支持横向联动滚动、首列固定与全宽上下对照。
+- **LaTeX 视图 · `/en`** — 自动按主文件 `\input` / `\include` 顺序解析章节，支持渲染逐词 Diff（内置离线 KaTeX 公式渲染，兼容常见零参自定义宏）与 Raw LaTeX 源码对照，支持随时保存版本快照（`en-v1`、`en-v2`…）。
+- **PDF 视图 · `/pdf`** — 内置离线 PDF.js 4.10.38 高清（HiDPI）渲染，支持原稿 PDF 与 `latexdiff` 红线 PDF 切换；支持双栏划词高亮、`Shift` 拖框、`Shift` 点击图钉与整页批注；移动端与桌面端缩放后均支持自由横向平移（桌面按住空格或中键拖动，手机双指缩放/栏宽 `185%` 横滑）。
+- **PR 审阅 · `/prs`** — [明确要求智能体提交本地改稿提案](#审阅-agent-提交的改稿-pr)，逐文件核对、批注或手改，在沙盒里检查 PDF，最后选择要合并的文件。
+- **全视图刷新位置记忆 & 移动端适配** — `/`、`/en`、`/pdf`、`/prs`、`/prs/<id>` 均自动记忆当前阅读页码/段落锚点、缩放倍率、子标签页与筛选条件，刷新或重开浏览器误差 ≤ 2px；完整适配 `390×844` 手机端（52px 单行顶栏、`☰` 侧栏抽屉、`⋯` 操作面板、触屏批注条与暗色/浅色主题同步）。
+- **并发安全的批注与内联编辑** — 各视图独立持久化批注（`user_annotations.json`、`en_annotations.json`、`pdf_annotations.json`），支持编辑、解决/重开、筛选与一键导出 Markdown；所有批注与源码保存均带原子写入与 SHA-256 ETag 并发保护，冲突时返回 HTTP `412` 并保留未保存草稿。
+- **多阶段学术审稿流程** — [SKILL.md](./SKILL.md) 与 [review-prompts.md](./references/review-prompts.md) 内置分节并行盲审、批注闭环裁决、声称强度校准、顶会风格精修与无先验二审模板。
 
-## Requirements
+## 环境要求
 
-Python 3.9+ on macOS or Linux runs the loopback server and source comparisons with the standard library. KaTeX and PDF.js ship locally. Viewing an existing PDF works offline without TeX.
+- **基础运行**：macOS 或 Linux，**Python 3.9+**（仅依赖 Python 标准库即可启动本地服务、源码对比与全部单元测试）。KaTeX 与 PDF.js 已离线打包在仓库内，无需联网即可浏览已有 PDF 与渲染公式。
+- **LaTeX 编译与红线 PDF（可选，仅针对可信 LaTeX 项目）**：需安装 TeX Live（`pdflatex`、论文所需宏包及按需 `bibtex`）；生成红线对比 PDF 额外需要 `latexdiff`。缺少工具时界面会返回清晰提示，编译失败绝不会覆盖上一次成功的 PDF。
+- **可选辅助工具**：Poppler 的 `pdfinfo`（用于精确统计 PDF 页数）；Chrome / Chromium（用于独立导出 Markdown A4 PDF 或运行浏览器端到端回归测试）。
 
-For trusted LaTeX projects, install TeX Live with `pdflatex`, the packages your paper uses and BibTeX if needed. Redlines additionally require `latexdiff`. Missing tools produce an error in the build view. A failed rebuild leaves the last good PDF intact. Poppler's `pdfinfo` is optional for page counts. Standalone Markdown PDF export uses Chrome or Chromium.
-
-## Repository Layout
+## 仓库目录结构
 
 ```text
 paper-review-studio/
-├── SKILL.md                      # Agent skill instructions (Antigravity / Claude Code / Codex / Paseo)
+├── SKILL.md                      # Agent Skill 规范说明（Antigravity / Claude Code / Codex / Paseo）
+├── README.md                     # 中文说明文档（默认）
+├── README.en.md                  # 英文说明文档
 ├── scripts/
-│   ├── init_workspace.py         # Scan manuscript, generate review_config.json & v1 snapshot
-│   ├── snapshot_version.py       # Snapshot live manuscript to vN & archive handled annotations
-│   ├── review_server.py          # Local Markdown, LaTeX, PDF and PR review server
-│   ├── ui_i18n.py                # English and Simplified Chinese interface messages
-│   ├── submit_pr.py              # Submit or revise a local proposal on request
-│   ├── pr_engine.py              # Proposal storage, review, preview builds and merges
-│   ├── latex_diff.py             # LaTeX snapshots, section diffs and redline PDFs
-│   └── export_pdf.py             # Standalone Tone UI A4 PDF exporter (Headless Chrome + KaTeX)
+│   ├── init_workspace.py         # 扫描论文目录，生成 review_config.json 与初始 v1 快照
+│   ├── snapshot_version.py       # 为当前 Markdown 稿件打 vN 快照并归档已处理批注
+│   ├── review_server.py          # 本地四视图审阅服务（Markdown / LaTeX / PDF / PRs）
+│   ├── ui_i18n.py                # 英文与简体中文界面文案和语言切换
+│   ├── submit_pr.py              # 按用户显式要求提交或更新本地改稿 PR 的 CLI
+│   ├── pr_engine.py              # PR 存储、三方冲突检测、沙盒红线/预览 PDF、手动编辑与安全合并引擎
+│   ├── latex_diff.py             # LaTeX 版本快照、分章逐词 Diff 与 latexdiff 红线 PDF 构建
+│   └── export_pdf.py             # Tone UI 风格 A4 PDF 离线导出器（Headless Chrome + KaTeX）
 ├── assets/
-│   ├── pdfjs/                    # Offline PDF.js, worker, CMaps and standard fonts
-│   └── katex/                    # Bundled offline KaTeX CSS, JS, and fonts
-├── tests/                        # Standard-library LaTeX regression tests
+│   ├── pdfjs/                    # 离线 PDF.js 4.10.38、Worker、CMaps 与标准字体
+│   └── katex/                    # 离线 KaTeX CSS、JS 与字体
+├── tests/                        # 标准库单元测试、HTTP 服务测试与 Playwright 浏览器 E2E 回归测试
 └── references/
-    └── review-prompts.md         # 5-pass PC reviewer & rebuttal prompt templates
+    └── review-prompts.md         # 5 轮 PC 审稿与 Rebuttal 提示词模板
 ```
 
 ---
 
-## Install as an Agent Skill
+## 作为 Agent Skill 安装
 
-Clone into your global or project skills directory:
+将本仓库克隆到全局或项目级 skills 目录即可：
 
 ```bash
-# Global (Antigravity / Claude Code / Codex)
+# 全局安装（Antigravity / Claude Code / Codex）
 git clone https://github.com/Nanah0sh1/paper-review-studio.git ~/.agents/skills/paper-review-studio
 
-# Or Antigravity global config directory
+# 或 Antigravity 全局配置目录
 git clone https://github.com/Nanah0sh1/paper-review-studio.git ~/.gemini/config/skills/paper-review-studio
 
-# Or project-local
+# 或项目本地安装
 git clone https://github.com/Nanah0sh1/paper-review-studio.git .agents/skills/paper-review-studio
 ```
 
 ---
 
-## Standalone CLI Quickstart
+## 快速开始（CLI）
 
-Run these commands from the skill directory. Leave the server in its own terminal while you edit and snapshot the manuscript.
+在 skill 目录下执行以下命令；建议让审阅服务保持在独立终端运行，同时在另一终端编辑与打快照。
 
 ```bash
-# 1. Initialize a review workspace from a directory of chapter .md files
+# 1. 从按章节拆分的 Markdown 目录初始化审阅工作区
 python3 scripts/init_workspace.py \
   --source ./paper \
   --workspace ./.review-studio \
   --title "MyPaper" \
   --venue "USENIX Security" \
-  --v1-label "v1 · Initial Draft"
+  --v1-label "v1 · 初始原稿"
 
-# 2. Launch the local visual diff & annotation server
+# 2. 启动本地可视化审阅与批注服务
 python3 scripts/review_server.py --workspace ./.review-studio --port 18765
-# Open http://127.0.0.1:18765/
+# 浏览器打开 http://127.0.0.1:18765/
 
-# 3. After revising your manuscript, snapshot v2 (and optionally archive handled notes)
+# 3. 论文改完一轮后，保存 v2 快照（可选归档已处理批注）
 python3 scripts/snapshot_version.py \
   --workspace ./.review-studio \
-  --label "v2 · First PC Revision" \
+  --label "v2 · 首轮 PC 修订" \
   --archive-annotations
-# Refresh http://127.0.0.1:18765/ to view v1 → v2 side-by-side!
+# 刷新 http://127.0.0.1:18765/ 即可对比 v1 → v2
 
-# 4. Export any version as a standalone Tone UI A4 PDF (requires Chrome/Chromium)
+# 4. 将任意 Markdown 版本导出为 Tone UI 风格 A4 PDF（需安装 Chrome/Chromium）
 python3 scripts/export_pdf.py \
   --workspace ./.review-studio \
   --version v2 \
@@ -124,89 +127,145 @@ python3 scripts/export_pdf.py \
 
 ---
 
-### Add LaTeX or an existing PDF
+### 接入 LaTeX 稿件或已有 PDF
 
-For a new workspace, add `--paper-dir ./tex --page-limit 10` to `init_workspace.py`. Both flags are optional. You can also set `paper_dir`, `venue` and `page_limit` in `review_config.json`. Relative config paths resolve from the workspace. The PDF page-limit hint appears only when a limit is set.
+初始化新工作区时可在 `init_workspace.py` 追加 `--paper-dir ./tex --page-limit 13`（均为可选参数），也可直接在 `review_config.json` 中配置 `paper_dir`、`venue`、`page_limit` 与 `public_url`（相对路径以工作区目录为基准；只有设置了 `page_limit` 时 PDF 视图才会显示页数上限提示）。
 
-Set `"language": "auto"`, `"en"` or `"zh"` in `review_config.json`. Missing or invalid values follow the browser. Use **中 / EN** beside the theme button (under **⋯** on small screens) to switch in place. The browser remembers this choice across views and tabs, overriding the workspace default. A link with `?lang=en` or `?lang=zh` takes priority for that page only. Manuscripts, custom labels and notes keep their original text.
+在 `review_config.json` 中设置 `"language": "auto"`、`"en"` 或 `"zh"`。省略或无效时自动跟随浏览器语言。点击主题按钮旁的 **中 / EN** 即可切换，手机上可在 **⋯** 菜单中找到。浏览器会记住选择，并在所有视图和标签页间同步。链接中的 `?lang=en` 或 `?lang=zh` 优先级最高，仅对当前页面生效。正文、自定义标签和批注内容保持原样。
 
-The default tabs are **Markdown | LaTeX | PDF | PRs**. To rename them and their browser titles, add `"tab_labels": {"markdown": "Draft", "latex": "Source", "pdf": "Proof", "prs": "Proposals"}` to `review_config.json` and refresh. The older `md` alias still works. Set `tab_labels.prs` to rename the PR tab. Omitted or blank labels keep their defaults.
+顶部默认四个标签页为 **Markdown | LaTeX | PDF | PRs**。如需自定义标签名称及浏览器标题，可在 `review_config.json` 中配置：
 
-For an existing workspace, supply the directory at launch. The server accepts `--host` (loopback only), `--port`, `--main-tex` (default `main.tex`) and `--pdf` (default `<paper-dir>/main.pdf`). Use `--pdf ./draft.pdf` alone to annotate an existing PDF. Markdown-only workspaces support proposals without PDF previews.
-
-```bash
-python3 scripts/review_server.py --workspace ./.review-studio --paper-dir ./tex
+```json
+{
+  "tab_labels": {
+    "markdown": "中文稿",
+    "latex": "英文源码",
+    "pdf": "排版 PDF",
+    "prs": "改稿提案"
+  }
+}
 ```
 
-The LaTeX CLI prints JSON. In a second terminal, run the following from the skill directory. Omit `--paper-dir` if configured in the workspace.
+对于已有工作区，可直接通过命令行参数指定 LaTeX 目录或独立 PDF：
 
 ```bash
-python3 scripts/latex_diff.py snapshot --workspace ./.review-studio --paper-dir ./tex
-# Edit the sources and rebuild the PDF before saving the next revision.
-python3 scripts/latex_diff.py snapshot --workspace ./.review-studio --paper-dir ./tex --label "Revised draft"
+python3 scripts/review_server.py --workspace ./.review-studio --paper-dir ./tex --port 18765
+```
+
+服务端支持 `--host`（仅限回环地址）、`--port`、`--main-tex`（默认 `main.tex`）与 `--pdf`（默认 `<paper-dir>/main.pdf`）。仅传 `--pdf ./draft.pdf` 即可对任意独立 PDF 做离线批注；纯 Markdown 工作区同样支持完整的 PR 审阅流（仅关闭 LaTeX PDF 预览）。
+
+LaTeX 版本管理 CLI 统一输出 JSON，可在另一终端执行：
+
+```bash
+# 保存当前 LaTeX 快照（en-v1、en-v2...）
+python3 scripts/latex_diff.py snapshot --workspace ./.review-studio --paper-dir ./tex --label "初稿"
+# 列出所有版本
 python3 scripts/latex_diff.py list --workspace ./.review-studio --paper-dir ./tex
+# 分章逐词 Diff
 python3 scripts/latex_diff.py section-diff --workspace ./.review-studio --paper-dir ./tex --base en-v1 --target en-v2
+# 构建 latexdiff 红线 PDF（加 --force 可绕过缓存）
 python3 scripts/latex_diff.py redline --workspace ./.review-studio --paper-dir ./tex --base en-v1 --target live
 ```
 
-Use the same `--main-tex` throughout for a different entry file. The parser follows uncommented `\input{...}` and `\include{...}` in order. Without these it tries sorted `sections/*.tex`, then other top-level TeX files, then the entry file's document body.
-
-Snapshot IDs default to `en-v1`, `en-v2` and so on. Set `snapshot_prefix` in the config or pass `--prefix rev-` to `snapshot` for IDs like `rev-1`. Snapshots in `en_versions/` capture TeX sources, referenced bibliographies and the current PDF if present. For a custom PDF, pass `--pdf` to `snapshot` as well. Redlines in `en_diffs/` use the project's current classes, styles and graphics. Keep those resources available. Use `redline --force` to bypass the cache.
-
-### Review an agent proposal
-
-**Agents may submit or revise a PR only on explicit request.** Reviewing, drafting, compiling and taking snapshots do not authorize submission. Merging requires separate approval. The proposal stays in the local workspace. No Git commit, push or hosting account is involved.
-
-Keep proposed files outside the live tree. From the skill directory, submit the complete new text for each changed file, using paths relative to the live source root. For example, to propose a change to `sections/intro.tex` and then revise the same proposal after feedback, run the following commands at the respective review stages.
-
-```bash
-python3 scripts/submit_pr.py --workspace ./review --paper-dir ./draft \
-  --title "Clarify the introduction" --author "Editor" --session "review-1" \
-  --summary-file ./candidate/summary.md --file sections/intro.tex=./candidate/intro.tex
-
-python3 scripts/submit_pr.py --workspace ./review --paper-dir ./draft \
-  --pr pr-001 --note "Limit the claim to survey respondents" --stdin-json < ./candidate/revision.json
-```
-
-For a one-sentence example file, `revision.json` could contain `{"files":{"sections/intro.tex":"Most respondents preferred the new format.\n"}}`. For each file already in the PR, edit its latest candidate text. Omitted files retain their proposals. A `null` value proposes deletion. The CLI also accepts `--patch` for a unified diff and `--dir` for a tree of text files. Use the same root for submission and the server. If `paper_dir` is configured, both use it by default. In a Markdown-only workspace the server uses `source_dir`, so pass that directory explicitly as `--paper-dir` to the CLI. Set `--base-url` for a nondefault server address.
-
-Open `/prs` to filter or search by title, author or file. The navigation badge counts open proposals and those awaiting changes. Open `/prs/<id>`, for example `/prs/pr-001`, to compare the current draft with the proposed result. Use `[` and `]` to step through changes. On a phone, open ☰ to select files. Add a note on a rendered block or a numbered source line, then resolve or reopen it. **Request Changes** prepares Markdown in the interface language. Click **Copy feedback** to copy it. The Markdown feedback includes open notes and a revision command. Check local workspace paths before sharing it.
-
-On an open PR or one awaiting changes, double-click a rendered paragraph or choose **Edit** to edit it in place. In **Source** mode, double-click a non-deleted line to open **Edit File** at that line. An ambiguous block opens the full candidate. **⌘/Ctrl+Enter** saves a revision under the original author with an optional note. **Esc** cancels. A stale save keeps your draft for comparison. Use **Resolve Conflict** to reconcile the three versions and remove the conflict markers. Saving a resolution updates that file’s PR base to the checked live version. Only **Merge** changes the live files. Restoring a file to its base withdraws its change. Close the PR to withdraw the last change.
-
-For trusted LaTeX sources, **Redline PDF** runs `latexdiff` against the current draft. **Preview PDF** compiles the selected candidate and reports pages, change in page count, overfull boxes and unresolved references or citations. Both use disposable build directories and the bundled offline PDF.js viewer. Changing the sources, selected files or PR revision invalidates the matching preview. **Shift+⌘/Ctrl+Enter** saves and rebuilds the sandbox redline. A failed build leaves the revision saved. The build directory isolates outputs but is not a security boundary for untrusted TeX.
-
-In either PDF tab, click **Download PDF** beside **PDF ↗** to save the displayed file. The filename includes the PR ID, revision and PDF type, for example `Example_pr-001_rev2_redline.pdf`.
-
-**Merge** rechecks the revision and selected files. A three-way merge preserves non-overlapping live edits. Overlapping edits block the affected files, which start unchecked. Merging a subset ends the PR and lists skipped files. By default the merge synchronizes the latest existing snapshot. Choose a new labeled snapshot to preserve that version. With automatic PDF rebuild enabled, a compile failure rolls the merge back and shows the log. Merged and closed proposals retain historical diffs. A closed proposal can be reopened.
-
-The loopback JSON API accepts `POST /api/prs` with a title and files map. Read `GET /api/prs/<id>` for the revision, diffs, comments and cached previews. The `feedback` endpoint accepts `"lang": "en"` (default) or `"lang": "zh"`. Post to `update`, `preview`, `merge`, `request-changes`, `feedback`, `close` or `reopen` below that path. Pass `expected_rev` to `update` or `merge` to reject stale revisions with HTTP 409. Use `selected_files` to limit the merge or preview. Merge conflicts also return HTTP 409. A failed rebuild returns HTTP 422 with `rolled_back` and `log`. Replace the `comments` array at `/api/prs/<id>/comments` using the returned `ETag` in `If-Match` or the `expected_etag` field. On HTTP 412 reconcile the latest notes before resaving your draft.
-
-Read `GET /api/prs/<id>/source?file=<path>` for the candidate text, revision and SHA-256. Send `file`, `expected_rev`, `expected_etag`, `mode` and `content` to `POST /api/prs/<id>/edit`. Use `file` for complete text, `block` with the returned half-open Unicode character offsets `start` and `end`, or `resolve_conflict` with `expected_live_sha256`. Optional fields include `note` and `rebuild_preview` (`redline` or `preview`). Check `preview.ok` separately from the save result. On HTTP 409 or 412 compare the latest source before retrying.
-
-For isolated end-to-end checks with Chrome, Node, TeX Live, `latexdiff` and `pdfinfo` installed, run `uv run --with playwright tests/i18n_browser.py`, `uv run --with playwright tests/pr_workflow_browser.py` and `uv run --with playwright tests/pr_edit_browser.py`. Each test uses temporary files and shuts down its own server.
-
-### Edit the live manuscript
-
-On `/en` and active PRs, ordinary LaTeX paragraphs open in **Visual** by default. Type `15%` as written. The editor escapes special characters and keeps citations, references, math and macros in locked chips. Double-click a chip to select its LaTeX in **Source**. The editor remembers your mode. Complex blocks and whole files open as source.
-
-Double-click paragraph text to edit in place, or tap **Edit**. In Side by Side, the base stays visible on the left. Drag to select text for annotation. For a whole file, use **Edit Chapter** on `/` or **Edit Section** on `/en`. The editor loads the current source from the configured `source_dir` or `paper_dir`. If a historical block no longer has a unique match, the editor opens the full live file for manual review. Saving updates that file in both the live draft and the latest snapshot, if one exists. Earlier snapshots stay read-only. Create a new snapshot before editing to preserve the current one.
-
-Saving keeps the selected comparison unless the target is historical. In that case the old target becomes the base and the latest snapshot becomes the target. Without an explicit comparison, `/` and `/en` show the last two snapshots when sources match, or latest → `live` when external edits are pending.
-
-Use **⌘/Ctrl+Enter** to save or **Esc** to cancel. On `/`, **Save Snapshot** copies all configured Markdown chapters to the next `vN` and updates the workspace labels. On `/en`, **Save & Rebuild PDF** (**Shift+⌘/Ctrl+Enter**) also updates the live and latest PDFs on success. A separate rebuild from `/pdf` updates the latest PDF only if the TeX and bibliography sources match. A failed build leaves the source saved, keeps the previous PDF and displays the compiler log in the open editor. A successful build links to both PDF views.
-
-Each edit checks the SHA-256 ETag of the complete file. If another writer changes it, the editor keeps your draft and shows the disk version. Load that version, merge your draft and save again before leaving the page.
-
-For client integrations, read `GET /api/md/source?chapter=<id>` or `GET /api/en/source?section=<id>`. Send the returned ETag in `If-Match` or `expected_etag` with JSON to `POST /api/md/edit` or `POST /api/en/edit`. Include the same `chapter` or `section`, replacement `content`, and `mode` (`file` or `block`). Block edits require `expected_block_text` and the returned half-open Unicode character offsets `raw_start` and `raw_end`. Markdown also accepts one-based inclusive `start_line` and `end_line`. Missing preconditions return HTTP 428. A stale revision or block returns HTTP 412 with current content and ETag. For LaTeX, set `rebuild: true` and check `saved` and `build.ok` separately. To capture a Markdown snapshot, post `{}` or a JSON object with a `label` to `/api/md/snapshot`.
-
-Run the parser, cache and editing tests with `python3 -m unittest discover -s tests`. They require only the Python standard library.
+解析器按主文件中未注释的 `\input{...}` 与 `\include{...}` 顺序发现章节；若主文件未拆分子文件，则依次回退至排序后的 `sections/*.tex`、顶层其他 `.tex` 文件或主文件正文。如需自定义快照前缀，可在配置中设置 `snapshot_prefix` 或传 `--prefix rev-`。
 
 ---
 
-## Credits & License
+### 审阅 Agent 提交的改稿 PR
 
-- Visual design tokens inspired by [ToneNote / Tone UI](https://github.com/realchendahuang/tonenote) (Radix Sand palette & restraint-first typography).
-- Math rendering powered by bundled [KaTeX](https://katex.org/) (MIT License).
-- PDF rendering uses [PDF.js 4.10.38](https://github.com/mozilla/pdf.js) ([Apache-2.0](./assets/pdfjs/LICENSE)). The bundled [CMaps](./assets/pdfjs/cmaps/LICENSE) and [standard fonts](./assets/pdfjs/standard_fonts/) include their own license notices.
-- Paper Review Studio is released under the [MIT License](./LICENSE).
+> **只有用户明确要求，智能体才能新建或更新 PR。** 审稿、起草、编译、保存快照或要求“先别动原稿”，都不构成提交授权。合并需要单独确认。提案保存在本地工作区（`<workspace>/prs/`），无需 Git 提交、推送或外部托管账号。
+
+#### 1. 提交与更新 PR（不改动正式原稿）
+
+将修改后的候选文件放在正式稿件目录之外，使用相对于源码根目录的路径通过 `scripts/submit_pr.py` 提交。更新已有文件时，以 PR 中的最新候选稿为准，提交该文件的完整内容。没提交的文件保留原有提案。
+
+```bash
+# 提交新 PR（例如修改 sections/intro.tex）
+python3 scripts/submit_pr.py \
+  --workspace ./.review-studio \
+  --paper-dir ./paper \
+  --title "Clarify the introduction" \
+  --author "Reviewer" \
+  --session "review-1" \
+  --summary-file ./candidate/summary.md \
+  --file sections/intro.tex=./candidate/intro.tex
+
+# 按作者确认的措辞，更新同一个 PR
+python3 scripts/submit_pr.py \
+  --workspace ./.review-studio \
+  --paper-dir ./paper \
+  --pr pr-001 \
+  --note "Limit the claim to survey respondents" \
+  --stdin-json < ./candidate/revision.json
+```
+
+支持五种输入方式：`--file REL=PATH`（可重复）、`--delete REL`、`--dir <暂存目录>`、`--patch <标准 unified diff>`（内存严格校验上下文打补丁，绝不触碰原稿）以及 `--stdin-json`（假设整个示例文件只有一句话，可传 `{"files":{"sections/intro.tex":"Most respondents preferred the new format.\n"}}`）。只有要提议删除某个文件时，才把该文件的值设为 `null`。在纯 Markdown 工作区中，请通过 `--paper-dir` 显式传入 `source_dir`；在 `review_config.json` 配置 `public_url` 或传 `--base-url` 可直接输出可点击的审阅链接。
+
+#### 2. 网页端 Diff、批注与手动编辑 PR
+
+- 打开 `/prs` 按状态（`Active` / `Merged` / `Closed` / `All`）筛选或按标题、作者、文件名搜索；顶栏 `PRs` 徽章实时显示待处理 PR 数量。
+- 打开 `/prs/<id>`（如 `/prs/pr-001`）进入 GitHub 风格审阅页：
+  - **Files Changed**：支持 **渲染逐词 Diff**（含离线 KaTeX）与 **源码行号 Unified Diff** 切换，`[` / `]` 跳转变更；手机端可通过 `☰` 抽屉选文件；可在任意渲染段落或源码行上添加、解决/重开评审批注。
+  - **退回修改（Request Changes）** 会将 PR 标为待修改，并汇总未解决批注与 `submit_pr.py --pr <id>` 命令。点 **复制反馈**，把内容粘回智能体对话，并明确要求更新同一个 PR。
+  - **手动编辑 PR**：在 `Open` / `Changes Requested` 状态的 PR 中，双击段落文字直接原位编辑，也可点 **「编辑」**。双击源码中未删除的行会打开 **「编辑整文件」** 并定位到该行。用 `⌘/Ctrl+Enter` 保存为新修订（保留原作者信息，绝不改动正式 `paper/`），用 `Shift+⌘/Ctrl+Enter` 保存并立即重编沙盒红线 PDF；遇并发修改（HTTP `409` / `412`）时保留草稿并支持对比最新版。
+  - **冲突解决**：若目标文件在 PR 打开后被其他改稿修改且存在重叠行冲突，可点击 **「解决冲突并编辑」** 直接在编辑器内处理三方冲突标记并刷新该文件的 PR 基线，无需改动正式稿件。
+
+#### 3. 沙盒红线 PDF、预览 PDF 与安全合并
+
+- **Redline PDF / Preview PDF**：在独立临时沙盒中基于当前正式稿 + 所选 PR 文件执行 `latexdiff` 与 `pdflatex`，实时展示页数、页数变化（`Δ`）、水平溢行（`Overfull \hbox`）数量以及未定义引用/文献计数，并通过离线 PDF.js 预览。修改正式稿、切换勾选文件或推送新修订会自动失效对应缓存。（注意：沙盒隔离构建输出，不作为不可信 TeX 代码的安全隔离边界。）
+- 在红线或预览标签页，点击 **PDF ↗** 旁的 **下载 PDF** 即可保存当前显示的文件。文件名包含 PR 编号、修订号和 PDF 类型，例如 `Example_pr-001_rev2_redline.pdf`。
+- **合并进原稿（Merge）** 前会重新核对修订号和所选文件。三方合并会保留原稿中互不重叠的修改，重叠冲突需要先处理。只合并部分文件也会结束整个 PR，系统会列出跳过的文件。合并默认同步最新快照，也可选 **合并并创建新版本快照** 来保留上一版。启用自动重编 PDF 后，如果编译失败，系统会回滚本次合并并展示日志。已合并或已关闭的 PR 保留历史差异。
+
+#### 4. 本地 JSON HTTP API 概览
+
+所有写操作接口均受回环地址与同源校验保护：
+
+- `GET /api/prs`、`POST /api/prs`、`GET /api/prs/<id>`、`POST /api/prs/<id>/update`（更新时可传 `expected_rev`，修订号过期会返回 `409`。请重新读取候选稿，核对改动后再提交。）
+- `GET /api/prs/<id>/source?file=<path>`、`POST /api/prs/<id>/edit`（支持 `mode`: `block` / `file` / `resolve_conflict`，校验 `expected_rev` 与 `expected_etag`，支持可选 `rebuild_preview`）
+- `POST /api/prs/<id>/preview`、`GET /api/prs/<id>/pdf`
+- `POST /api/prs/<id>/merge`（支持 `selected_files`、`expected_rev`、`sync_latest`、`create_snapshot`、`rebuild_pdf`；冲突返回 `409`，编译失败回滚返回 `422`）
+- `POST /api/prs/<id>/request-changes`、`POST /api/prs/<id>/feedback`（可选 `"lang": "en"` 或 `"lang": "zh"`，默认英文）、`POST /api/prs/<id>/close`、`POST /api/prs/<id>/reopen`
+- `GET / POST /api/prs/<id>/comments`（带 `If-Match` / `expected_etag` `412` 并发保护）
+
+---
+
+### 在线编辑正式稿件（`/` 与 `/en`）
+
+双击段落文字直接原位编辑，也可以点 **「编辑」**。并排模式保留左侧原文，拖选文字仍可批注。要编辑整个文件，请点 **「编辑整章」**（`/`）或 **「编辑整节 .tex」**（`/en`）。
+
+在 `/en` 和可编辑的 PR 中，普通 LaTeX 段落默认用 **可视化** 模式。直接输入 `15%` 即可，保存时会自动转义。引用、交叉引用、行内公式和宏显示为锁定的标签，双击标签可切到 **源码** 并选中原文。编辑器会记住模式偏好。复杂结构和整文件始终用源码编辑。
+
+- `⌘/Ctrl+Enter` 保存，`Esc` 取消；在 `/en` 中按 `Shift+⌘/Ctrl+Enter` 可 **保存并重编 PDF**（编译失败时保留已保存源码与上一版可用 PDF，并在编辑器内展示日志）。
+- 保存后同时更新正式稿件与当前最新快照，历史快照始终保持只读；如需保留旧版请先点击 **保存快照**。
+- 每次保存均校验完整文件的 SHA-256 ETag；若磁盘文件已被其他工具修改，返回 HTTP `412` 并保留编辑器中的草稿以便合并。
+- 对应 API：`GET / POST /api/md/source|edit|snapshot`、`GET / POST /api/en/source|edit`。
+
+---
+
+## 运行测试
+
+仅使用 Python 标准库即可运行全部单元与 HTTP 服务回归测试：
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+如本机已安装 Chrome、Node.js、TeX Live、`latexdiff` 与 `pdfinfo`，还可运行独立隔离的浏览器端到端回归测试（测试会自动使用临时目录并关闭临时端口）：
+
+```bash
+uv run --with playwright tests/i18n_browser.py
+uv run --with playwright tests/pr_workflow_browser.py
+uv run --with playwright tests/pr_edit_browser.py
+uv run --with playwright tests/pr_position_browser.py
+uv run --with playwright tests/reading_position_browser.py
+uv run --with playwright tests/pdf_panning_browser.py
+```
+
+---
+
+## 致谢与许可
+
+- 视觉设计令牌受 [ToneNote / Tone UI](https://github.com/realchendahuang/tonenote) 启发（Radix Sand 配色与克制排版体系）。
+- 公式渲染由离线打包的 [KaTeX](https://katex.org/)（MIT License）驱动。
+- PDF 渲染采用离线打包的 [PDF.js 4.10.38](https://github.com/mozilla/pdf.js)（[Apache-2.0](./assets/pdfjs/LICENSE)），内含 [CMaps](./assets/pdfjs/cmaps/LICENSE) 与 [标准字体](./assets/pdfjs/standard_fonts/) 及其各自许可声明。
+- Paper Review Studio 基于 [MIT License](./LICENSE) 开源发布。

@@ -94,7 +94,7 @@ python3 scripts/latex_diff.py redline --workspace <workspace> --base en-v1 --tar
 - On an active PR, double-click paragraph text or tap **Edit** to edit in place. Double-click a non-deleted source line to open **Edit File** at that line. **Resolve Conflict** opens the three-way text. Remove the markers and save to rebase that file against the checked live version. Each save records a revision and optional note, preserves the submitting author and leaves live files untouched until **Merge**. On a stale save, compare the retained draft with the latest candidate.
 - For trusted LaTeX projects, inspect changes in **Redline PDF** and check the clean **Preview PDF** against the page limit. Check overflow and unresolved references. Rebuild both sandbox PDFs for the final revision and file selection. **Shift+⌘/Ctrl+Enter** in a PR editor saves and rebuilds the sandbox redline.
 - Merge preserves disjoint edits via a three-way merge and blocks overlapping edits. A selective merge finishes the proposal and lists skipped files. The default synchronizes the latest snapshot. Choose a new snapshot to keep the prior version intact. With automatic PDF rebuild enabled, compile failure rolls back the merge. Recheck conflicts after HTTP 409 and reconcile stale comments after HTTP 412.
-- See the [CLI examples and HTTP contract](./README.md#review-an-agent-proposal) for revision payloads and verification.
+- See the [CLI examples and HTTP contract](./README.en.md#review-an-agent-proposal) for revision payloads and verification.
 
 ### Manual editing during review
 
