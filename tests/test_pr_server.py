@@ -214,8 +214,15 @@ class ServerTests(unittest.TestCase):
             self.assertEqual((preview["ok"], preview["rev"], preview["mode"]), (True, rev, mode))
             self.assertNotIn("pdf_path", preview)
             old = preview["pdf_url"]
-            self.assertTrue(self.call(old).startswith(b"%PDF-"))
-            self.assertEqual(result["detail"]["cached_previews"][mode]["pdf_url"], old)
+            self.assertEqual(preview["download_url"], old + "&download=1")
+            cached = result["detail"]["cached_previews"][mode]
+            self.assertEqual(cached["pdf_url"], old)
+            self.assertEqual(cached["download_url"], preview["download_url"])
+            content = self.call(old)
+            self.assertTrue(content.startswith(b"%PDF-"))
+            self.assertEqual(self.call(cached["download_url"]), content)
+            self.assertEqual(self.headers["Content-Disposition"],
+                             f'attachment; filename="paper_pr-001_rev{rev}_{mode}.pdf"')
             self.assertEqual((main.read_text(), server.PDF_PATH.read_bytes()), (original, before))
         self.assertTrue(self.call(self.key + "/merge", dict(expected_rev=3))["merge_info"]["pdf_rebuilt"])
         self.assertEqual(main.read_text(), candidate)
@@ -301,12 +308,30 @@ class ServerTests(unittest.TestCase):
         stats = server.pr_engine._compile_stats("Overfull \\vbox\nOverfull \\hbox\n")
         self.assertEqual(stats["overfull_count"], 1)
 
+    def test_preview_pdf_disposition(self):
+        self.create()
+        config = dict(self.config, title='  Sample / "Draft" 试稿\r\n')
+        (self.ws / "review_config.json").write_text(json.dumps(config))
+        for mode in ("preview", "redline"):
+            name = f"{mode}_{'a' * 64}.pdf"
+            pdf = b"%PDF-1.4\n% " + mode.encode() + b"\n%%EOF\n"
+            (self.ws / "prs/pr-001/preview" / name).write_bytes(pdf)
+            for query, disposition in (("", "inline"), ("&download=0", "inline"), ("&download=1", "attachment")):
+                with self.subTest(mode=mode, query=query):
+                    body = self.call(self.key + "/pdf?file=" + name + query)
+                    self.assertEqual(body, pdf)
+                    self.assertEqual(self.headers["Content-Type"], "application/pdf")
+                    self.assertEqual(self.headers["Content-Length"], str(len(pdf)))
+                    self.assertEqual(self.headers["Content-Disposition"],
+                                     f'{disposition}; filename="Sample-Draft_pr-001_rev1_{mode}.pdf"')
+
     def test_preview_boundary(self):
         self.create()
         path = self.key + "/pdf?file="
         name = "preview_" + "1" * 64 + ".pdf"
         for part in ("../main.pdf", "%2e%2e%2f" + name, name + "%00", name + "&file=" + name, "a.pdf"):
             self.call(path + part, status=400)
+            self.call(path + part + "&download=1", status=400)
         self.call(path + name, status=404)
         folder = self.ws / "prs/pr-001/preview"
         (folder / name).symlink_to(self.one)
@@ -334,6 +359,7 @@ class ServerTests(unittest.TestCase):
         args = dict(mode="preview", selected_files=[main.name])
         result = self.call(url, args)
         self.assertNotIn("pdf_path", result)
+        self.assertEqual(result["download_url"], result["pdf_url"] + "&download=1")
         self.assertFalse(result["cached"])
         self.assertEqual((result["base_pages"], result["pages"], result["page_delta"], result["page_limit"]),
                          (1, 1, 0, 3))

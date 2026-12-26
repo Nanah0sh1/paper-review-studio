@@ -5128,6 +5128,84 @@ mobileControls(false, {json.dumps(not latex and has_source())});
     return ui_i18n.render(page, cfg, query, accept_language)
 
 
+PDF_LAYER_STYLE = """
+/* PDF.js 4.10.38 textLayer rules only. Keep the full viewer stylesheet's
+   document, dialog and form defaults out of the Tone UI (Mozilla, Apache 2.0). */
+.hiddenCanvasElement { display: none; }
+.pdf-page-stage, .sheet {
+  position: relative; overflow: hidden; user-select: text; color-scheme: light;
+  --scale-round-x: 0.01px; --scale-round-y: 0.01px;
+}
+.pdf-page-stage canvas, .sheet canvas {
+  display: block; position: relative; z-index: 1; width: 100%; height: 100%;
+}
+.pdf-page-stage .textLayer, .sheet .textLayer {
+  position: absolute; inset: 0; z-index: 2; line-height: 1; overflow: clip;
+  text-align: initial; transform-origin: 0 0; forced-color-adjust: none;
+  -webkit-text-size-adjust: none; text-size-adjust: none; caret-color: CanvasText;
+}
+.textLayer :is(span, br) {
+  color: transparent; position: absolute; white-space: pre; cursor: text;
+  transform-origin: 0 0; font-weight: normal; letter-spacing: normal;
+}
+.textLayer span.markedContent { top: 0; height: 0; }
+.textLayer[data-main-rotation="90"] { transform: rotate(90deg) translateY(-100%); }
+.textLayer[data-main-rotation="180"] { transform: rotate(180deg) translate(-100%, -100%); }
+.textLayer[data-main-rotation="270"] { transform: rotate(270deg) translateX(-100%); }
+.textLayer ::selection { color: transparent; background: rgba(0, 112, 204, 0.28); }
+.textLayer br::selection { background: transparent; }
+.page-error { position:absolute; z-index:4; top:20px; left:20px; color:#a11; background:#fff; }
+"""
+
+
+PDF_LAYER_CLIENT = r"""
+function alignTextRuns(spans, items, viewport) {
+  // PDF.js measures fonts on a DPR-scaled canvas. Browser fallback fonts and
+  // CSS hinting may still differ. Batch reads, then correct horizontal runs
+  // about the same top-left origin, preserving PDF.js's existing transforms.
+  const fixes = [];
+  const swapped = viewport.rotation % 180 !== 0;
+  for (let i = 0; i < spans.length; i++) {
+    const item = items[i];
+    if (!item.str?.trim() || !item.width || item.transform[1] || item.transform[2]) continue;
+    const rect = spans[i].getBoundingClientRect();
+    const measured = swapped ? rect.height : rect.width;
+    const expected = item.width * viewport.scale;
+    if (measured && Math.abs(measured - expected) > 0.2) {
+      fixes.push([spans[i], expected / measured]);
+    }
+  }
+  for (const [span, ratio] of fixes) span.style.transform += ` scaleX(${ratio})`;
+}
+
+async function renderPdfText(pdfjsLib, job, page, viewport, layer) {
+  const content = await page.getTextContent();
+  // A PR sheet can be reused at a new zoom while extraction is in flight.
+  if (!layer.isConnected) return;
+  // The surrounding UI language must not change PDF.js's font metrics.
+  layer.lang = content.lang || 'en';
+  pdfjsLib.setLayerDimensions(layer, viewport);
+  const text = new pdfjsLib.TextLayer({ textContentSource: content, container: layer, viewport });
+  job.text = text;
+  try {
+    await text.render();
+    if (layer.isConnected) alignTextRuns(text.textDivs, content.items, viewport);
+  } finally {
+    if (job.text === text) job.text = null;
+  }
+}
+
+function cancelPdfText(job) {
+  const text = job.text;
+  job.text = null;
+  // PDF.js 4.10 queues a read of the single content chunk in render().
+  // Let that read run before cancel() nulls its reader. Capture only the
+  // old layer because a zoom can already have reused this sheet.
+  if (text) queueMicrotask(() => text.cancel());
+}
+"""
+
+
 def render_pdf_html(query=None, accept_language="") -> str:
     cfg = load_config(WORKSPACE)
     doc_title = cfg.get("title", "Paper Review Studio")
@@ -5146,6 +5224,8 @@ def render_pdf_html(query=None, accept_language="") -> str:
         "MOBILESTYLE": MOBILE_STYLE,
         "MOBILECLIENT": MOBILE_CLIENT,
         "POSITIONCLIENT": POSITION_CLIENT,
+        "LAYERSTYLE": PDF_LAYER_STYLE,
+        "LAYERCLIENT": PDF_LAYER_CLIENT,
         "TITLE": html.escape(doc_title),
         "VENUE": html.escape(" · ".join(filter(None, [venue, "LaTeX PDF" if has_source() else "PDF"]))),
         "HINT": hint,
@@ -5498,37 +5578,13 @@ aside.sidebar {
 }
 .pdf-page-hdr-left { display: flex; align-items: center; gap: 8px; font-weight: 600; }
 .pdf-page-stage {
-  position: relative; background: #ffffff;
-  border-radius: 4px; box-shadow: var(--tone-shadow-page);
-  overflow: hidden; user-select: text; color-scheme: light;
-  --scale-round-x: 0.01px; --scale-round-y: 0.01px;
-}
-.pdf-page-stage canvas {
-  display: block; position: relative; z-index: 1;
+  background: #ffffff; border-radius: 4px; box-shadow: var(--tone-shadow-page);
 }
 
-/* PDF.js 4.10.38 textLayer rules only. Keep the full viewer stylesheet's
-   document, dialog and form defaults out of the Tone UI (Mozilla, Apache 2.0). */
-.hiddenCanvasElement { display: none; }
-.pdf-page-stage .textLayer {
-  position: absolute; inset: 0; z-index: 2; line-height: 1; overflow: clip;
-  text-align: initial; transform-origin: 0 0; forced-color-adjust: none;
-  -webkit-text-size-adjust: none; text-size-adjust: none; caret-color: CanvasText;
-}
-.textLayer :is(span, br) {
-  color: transparent; position: absolute; white-space: pre; cursor: text;
-  transform-origin: 0 0; font-weight: normal; letter-spacing: normal;
-}
-.textLayer span.markedContent { top: 0; height: 0; }
-.textLayer[data-main-rotation="90"] { transform: rotate(90deg) translateY(-100%); }
-.textLayer[data-main-rotation="180"] { transform: rotate(180deg) translate(-100%, -100%); }
-.textLayer[data-main-rotation="270"] { transform: rotate(270deg) translateX(-100%); }
-.textLayer ::selection { background: rgba(0, 112, 204, 0.28); }
-.textLayer br::selection { background: transparent; }
+@@LAYERSTYLE@@
 body.tool-box .textLayer, body.tool-box .pdf-annot-badge { pointer-events: none; }
 body.tool-box .pdf-page-stage { cursor:crosshair; user-select:none; -webkit-user-select:none; }
 body.tool-box .annot-layer { pointer-events:auto; touch-action:none; -webkit-touch-callout:none; }
-.page-error { position:absolute; z-index:4; top:20px; left:20px; color:#a11; background:#fff; }
 
 /* Annotation overlay layer above canvas/text */
 .annot-layer {
@@ -6881,7 +6937,7 @@ function releasePage(stage) {
   if (!job) return;
   renders.delete(stage);
   job.task?.cancel();
-  job.text?.cancel();
+  cancelPdfText(job);
   job.canvas.remove();
   job.canvas.width = job.canvas.height = 0;
   job.layer.remove();
@@ -6889,24 +6945,7 @@ function releasePage(stage) {
   delete stage.dataset.rendered;
 }
 
-function alignTextRuns(spans, items, viewport) {
-  // PDF.js measures fonts on a DPR-scaled canvas. Browser fallback fonts and
-  // CSS hinting may still differ. Batch reads, then correct horizontal runs
-  // about the same top-left origin, preserving PDF.js's existing transforms.
-  const fixes = [];
-  const swapped = viewport.rotation % 180 !== 0;
-  for (let i = 0; i < spans.length; i++) {
-    const item = items[i];
-    if (!item.str?.trim() || !item.width || item.transform[1] || item.transform[2]) continue;
-    const rect = spans[i].getBoundingClientRect();
-    const measured = swapped ? rect.height : rect.width;
-    const expected = item.width * viewport.scale;
-    if (measured && Math.abs(measured - expected) > 0.2) {
-      fixes.push([spans[i], expected / measured]);
-    }
-  }
-  for (const [span, ratio] of fixes) span.style.transform += ` scaleX(${ratio})`;
-}
+@@LAYERCLIENT@@
 
 async function paintPage(stage) {
   if (renders.has(stage)) return;
@@ -6921,7 +6960,6 @@ async function paintPage(stage) {
     const dpr = Math.min(renderDpr, Math.sqrt(16000000 / (viewport.width * viewport.height)));
     canvas.width = Math.round(viewport.width * dpr);
     canvas.height = Math.round(viewport.height * dpr);
-    canvas.style.width = canvas.style.height = '100%';
     stage.prepend(canvas, layer);
     // DPR only affects the backing store. CSS, text and annotation geometry
     // always use the same unscaled viewport in logical pixels.
@@ -6930,16 +6968,8 @@ async function paintPage(stage) {
     await job.task.promise;
     if (renders.get(stage) !== job) return;
     job.task = null;
-    const content = await page.getTextContent();
+    await renderPdfText(pdfjsLib, job, page, viewport, layer);
     if (renders.get(stage) !== job) return;
-    // The surrounding Chinese UI must not change PDF.js's Latin font metrics.
-    layer.lang = content.lang || 'en';
-    pdfjsLib.setLayerDimensions(layer, viewport);
-    job.text = new pdfjsLib.TextLayer({ textContentSource: content, container: layer, viewport });
-    await job.text.render();
-    if (renders.get(stage) !== job) return;
-    alignTextRuns(job.text.textDivs, content.items, viewport);
-    job.text = null;
     stage.dataset.rendered = 'true';
   } catch (err) {
     if (renders.get(stage) !== job) return;
@@ -7304,11 +7334,12 @@ def render_pr_html(pr_id=None, unavailable=None, *, query=None, accept_language=
     fields = {
         "TITLE": html.escape(cfg.get("title") or "Paper Review Studio"),
         "LABEL": labels[TAB_ROUTES[route]], "EMBLEM": TONE_EMBLEM, "SWITCH": studio_switch(route, labels),
-        "STYLE": SWITCH_STYLE + PR_STYLE + EDIT_PANEL_STYLE, "SYNC": THEME_SYNC + BADGE_CLIENT,
+        "STYLE": SWITCH_STYLE + PR_STYLE + PDF_LAYER_STYLE + EDIT_PANEL_STYLE,
+        "SYNC": THEME_SYNC + BADGE_CLIENT,
         "LANG": ui_i18n.BUTTON, "SUN": ICON_SUN, "MOON": ICON_MOON, "ID": json.dumps(pr_id),
         "PDF": html.escape(PDF_PATH.name if PDF_PATH else "main.pdf"),
         "WORKSPACE": hashlib.sha256(os.fsencode(Path(WORKSPACE).resolve())).hexdigest()[:16],
-        "CLIENT": POSITION_CLIENT + EDIT_SURFACES + PR_CLIENT if not unavailable else "",
+        "CLIENT": POSITION_CLIENT + EDIT_SURFACES + PDF_LAYER_CLIENT + PR_CLIENT if not unavailable else "",
         "EDITOR": (EDIT_TEMPLATE + '<button id="sel-bubble" hidden data-i18n="pr.selection"></button>') if pr_id else "",
         "CONTENT": ('<section class="box pad" data-i18n="pr.unavailable"></section>'
                     if unavailable else '<div class="quiet" data-i18n="pr.loading"></div>'),
@@ -7390,14 +7421,14 @@ PR_STYLE = """
 body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
   overflow-wrap:anywhere; -webkit-text-size-adjust:100% }
 :is(button,input,textarea,select) { font:inherit; color:inherit; accent-color:var(--green) }
-input:not([type=checkbox],[type=radio]), textarea, select, button {
+input:not([type=checkbox],[type=radio]), textarea, select, button, a.tone-btn {
   background:var(--surface); border:1px solid var(--edge); border-radius:8px; padding:5px 11px; min-height:34px; max-width:100% }
 input:is([type=checkbox],[type=radio]) { width:16px; height:16px; margin:0; vertical-align:middle; flex:none }
 textarea { width:100%; resize:vertical; display:block; margin:10px 0 }
 button, summary, label, input:is([type=checkbox],[type=radio]) { cursor:pointer }
-button { font-weight:550; font-size:13px; touch-action:manipulation }
+button, a.tone-btn { font-weight:550; font-size:13px; touch-action:manipulation }
 button:disabled { opacity:.5; cursor:default }
-button:hover:enabled, button[aria-pressed=true], .file-link:hover { background:var(--soft) }
+button:hover:enabled, button[aria-pressed=true], .file-link:hover, a.tone-btn:hover { background:var(--soft) }
 button[aria-pressed=true] { border-color:var(--muted) }
 button.primary { background:#18774c; color:white; border-color:#14613f }
 button.primary:hover:enabled { background:#105d3b }
@@ -7405,6 +7436,7 @@ button.request { background:color-mix(in srgb,var(--amber) 10%,var(--surface)); 
 button.flat { border-color:transparent; background:transparent; padding:3px 6px }
 a { text-decoration:none; color:var(--blue) }
 a:hover { text-decoration:underline }
+a.tone-btn { display:inline-flex; align-items:center; color:var(--ink); text-decoration:none }
 h1,h2,h3,p { margin:0 }
 h1 { font-size:clamp(22px,2.2vw,32px); letter-spacing:-.03em; line-height:1.3 }
 h2 { font-size:17px } h3 { font-size:15px }
@@ -7513,9 +7545,9 @@ dialog label { display:block; padding:6px 0 }
 dialog input[type=text] { width:100% }
 #toast { position:fixed; z-index:50; bottom:20px; left:50%; transform:translateX(-50%); background:var(--ink);
   color:var(--surface); padding:10px 18px; border-radius:12px; max-width:90vw }
+.pdf-actions { flex:1 0 auto; max-width:100%; white-space:nowrap }
 .pdf-port { width:100%; overflow:auto; background:var(--soft); border-radius:10px; touch-action:pan-x pan-y pinch-zoom }
-.sheet { position:relative; margin:12px auto; background:white; box-shadow:0 1px 4px #0002 }
-.sheet canvas { display:block; width:100%; height:100% }
+.sheet { margin:12px auto; background:white; box-shadow:0 1px 4px #0002 }
 @media(max-width:960px) {
   .layout { grid-template-columns:210px minmax(0,1fr); gap:10px }
   .tree { padding:4px }
@@ -7540,7 +7572,10 @@ dialog input[type=text] { width:100% }
   .drawer-open .tree { display:block }
   #shade { position:fixed; z-index:31; inset:0 }
   .tools { gap:4px }
-  .tools :is(button,select),.filters button { padding:5px 7px; font-size:12px }
+  .tools :is(button,select,.tone-btn),.filters button { padding:5px 7px; font-size:12px }
+  #build-result .tools button { flex:auto }
+  .pdf-actions { flex-basis:100% }
+  .pdf-actions a { display:inline-flex; align-items:center; min-height:36px }
   .filters,.tabs { gap:6px; margin:12px 0 }
   .filters { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) }
   .filters #search { grid-column:1/-1 }
@@ -8476,6 +8511,11 @@ async function showPDF(url) {
   let observer, resize, stopped=false, sheets=[], width=0, generation=0;
   function clear(sheet) {
     sheet.job?.cancel(); sheet.job=null;
+    cancelPdfText(sheet);
+    if (sheet.canvas) {
+      sheet.canvas.width=sheet.canvas.height=0;
+      sheet.canvas=null;
+    }
     sheet.node.replaceChildren();
   }
   viewer={
@@ -8544,13 +8584,25 @@ async function showPDF(url) {
   }
   function draw(sheet) {
     if (sheet.node.firstChild) return sheet.ready;
-    const canvas=document.createElement('canvas');
-    const scale=Math.min(devicePixelRatio||1,Math.sqrt(16000000/(sheet.view.width*sheet.view.height)));
-    canvas.width=Math.ceil(sheet.view.width*scale); canvas.height=Math.ceil(sheet.view.height*scale);
-    sheet.node.append(canvas);
-    sheet.job=sheet.page.render({canvasContext:canvas.getContext('2d'),viewport:sheet.view,transform:[scale,0,0,scale,0,0]});
-    sheet.ready=sheet.job.promise.then(()=>canvas.dataset.rendered='true').catch(err=>{
-      if (!stopped && canvas.isConnected && err.name!=='RenderingCancelledException') sheet.node.innerHTML=label('renderFailed')+' '+esc(err.message);
+    const viewport=sheet.view;
+    const canvas=sheet.canvas=document.createElement('canvas');
+    const layer=document.createElement('div');
+    layer.className='textLayer';
+    const scale=Math.min(devicePixelRatio||1,Math.sqrt(16000000/(viewport.width*viewport.height)));
+    canvas.width=Math.ceil(viewport.width*scale); canvas.height=Math.ceil(viewport.height*scale);
+    sheet.node.append(canvas,layer);
+    const transform=[canvas.width/viewport.width,0,0,canvas.height/viewport.height,0,0];
+    sheet.job=sheet.page.render({canvasContext:canvas.getContext('2d'),viewport,transform});
+    sheet.ready=sheet.job.promise.then(async ()=>{
+      if (sheet.canvas!==canvas) return;
+      sheet.job=null;
+      await renderPdfText(lib,sheet,sheet.page,viewport,layer);
+      if (sheet.canvas===canvas) canvas.dataset.rendered='true';
+    }).catch(err=>{
+      if (sheet.canvas!==canvas) return;
+      // Keep the bitmap readable even if text extraction failed.
+      layer.remove();
+      sheet.node.insertAdjacentHTML('beforeend','<div class="page-error">'+label('renderFailed')+' '+esc(err.message)+'</div>');
     });
     return sheet.ready;
   }
@@ -8568,6 +8620,7 @@ async function showPDF(url) {
       clear(s);
       s.view=s.page.getViewport({scale:(width-12)*zoom/s.page.getViewport({scale:1}).width});
       s.node.style.width=s.view.width+'px'; s.node.style.height=s.view.height+'px';
+      s.node.style.setProperty('--scale-factor',String(s.view.scale));
       observer.observe(s.node);
     });
     const last=sheets.at(-1);
@@ -8617,7 +8670,11 @@ function pdfTab() {
   $('#build-result').innerHTML=logView(r)+`<div class="row tools">
     ${btn('fit',label('fit'))+btn('column',label('column'))}
     ${btn('minus','−',UI.attrs('aria-label','pr.zoomOut'))+btn('plus','+',UI.attrs('aria-label','pr.zoomIn'))}
-    <span id="page" class="meta"></span><a class="push" target="_blank" rel="noopener" href="${esc(r.pdf_url)}">PDF ↗</a></div>
+    <div class="row pdf-actions">
+      <span id="page" class="meta"></span>
+      <a class="push" target="_blank" rel="noopener" href="${esc(r.pdf_url)}" ${UI.attrs('aria-label','pr.openPDF')}>PDF ↗</a>
+      <a class="tone-btn" download href="${esc(r.download_url)}">${label('downloadPDF')}</a>
+    </div></div>
     <div class="pdf-port" id="sheets">${label('loadingPDF')}</div>`;
   showPDF(r.pdf_url).catch(err=>toast(errorView(err)));
 }
@@ -8707,7 +8764,7 @@ document.addEventListener('click',async e=>{
 # revision, source tree, entry point and selection, including local resources.
 PR_ROUTE = re.compile(r"/api/prs(?:/(pr-[0-9]{3,})(?:/([a-z-]+))?)?")
 PR_PAGE = re.compile(r"/prs(?:/(pr-[0-9]{3,}))?/?")
-PR_PDF = re.compile(r"(?:redline|preview)_[0-9a-f]{64}\.pdf")
+PR_PDF = re.compile(r"(redline|preview)_[0-9a-f]{64}\.pdf")
 
 
 def pr_root():
@@ -8723,6 +8780,7 @@ def preview_result(pr_id, result):
     path = result.pop("pdf_path", None)
     if path:
         result["pdf_url"] = f"/api/prs/{pr_id}/pdf?file={Path(path).name}"
+        result["download_url"] = result["pdf_url"] + "&download=1"
     for k in ("pages", "base_pages", "page_delta", "overfull_count", "undefined_refs", "undefined_cites"):
         result.setdefault(k, None)
     return result
@@ -9005,14 +9063,22 @@ class UnifiedHandler(BaseHTTPRequestHandler):
                 return self._json(dict(ok=True, **result), headers={"ETag": result["etag"]})
             if action == "pdf":
                 names = query.get("file", [])
-                if len(names) != 1 or not PR_PDF.fullmatch(names[0]):
+                match = PR_PDF.fullmatch(names[0]) if len(names) == 1 else None
+                if not match:
                     return self._error(400, "Invalid preview filename")
                 ws = Path(WORKSPACE).resolve()
                 path = ws / "prs" / pr_id / "preview" / names[0]
                 if path.resolve() != path or not path.is_file():
                     return self._error(404, "Unknown preview")
+                # Each revision invalidates the previous PDFs before releasing the PR lock.
+                rev = pr_engine.get_pr(ws, pr_id).get("current_rev")
+                revision = f"_rev{rev}" if type(rev) is int and rev > 0 else ""
+                filename = f"{download_slug()[:180]}_{pr_id}{revision}_{match[1]}.pdf"
+                disposition = "attachment" if query.get("download") == ["1"] else "inline"
+                headers = {"Content-Disposition": f'{disposition}; filename="{filename}"'}
                 with path.open("rb") as stream:
-                    self._send_stream(stream, os.fstat(stream.fileno()).st_size, "application/pdf")
+                    self._send_stream(stream, os.fstat(stream.fileno()).st_size, "application/pdf",
+                                      extra_headers=headers)
                 return
             return self._error(404, "Unknown proposal route")
         except FileNotFoundError:

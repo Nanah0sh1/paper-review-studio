@@ -91,6 +91,29 @@ def bounds(page, mobile):
     assert result[:2] == [0, 0] and (not mobile or result[2] == 52), (page.url, result)
 
 
+def check_pdf_download(page, mode, lang, mobile):
+    bar = page.locator("#build-result .tools")
+    inline = bar.locator('a[target="_blank"]')
+    download = bar.locator("a[download]")
+    expect(inline).to_have_text("PDF ↗")
+    expect(download).to_have_text("下载 PDF" if lang == "zh" else "Download PDF")
+    expect(download).to_have_attribute("href", inline.get_attribute("href") + "&download=1")
+    bounds(page, mobile)
+    assert bar.evaluate("""bar => {
+      const [open, save] = [...bar.querySelectorAll('a')].map(a => a.getBoundingClientRect());
+      return open.right <= save.left && Math.abs(open.top + open.height/2 - save.top - save.height/2) < 1
+        && [bar, ...bar.querySelectorAll('div, a, button, #page')].every(el => el.scrollWidth <= el.clientWidth);
+    }"""), (mode, lang, mobile)
+    with page.expect_download() as event:
+        if mobile:
+            download.tap()
+        else:
+            download.click()
+    saved = event.value
+    assert saved.suggested_filename == f"Example_pr-001_rev1_{mode}.pdf", saved.suggested_filename
+    assert saved.path().read_bytes().startswith(b"%PDF-")
+
+
 def verify(page, url, draft, mobile, scheme):
     loc = page.locator
 
@@ -205,6 +228,7 @@ def verify(page, url, draft, mobile, scheme):
             print(loc("#review").inner_text(), flush=True)
             raise
         assert loc("#sheets canvas").first.evaluate("c=>c.width >= c.clientWidth*1.95")
+        check_pdf_download(page, mode, "en", mobile)
         expect(loc("#telemetry")).to_contain_text("Original 2 pages" if mode == "redline" else "2p → 2p (Δ0)")
         if mode == "preview":
             expect(loc("#telemetry .bad")).to_contain_text("Limit 1p")
@@ -232,6 +256,7 @@ def verify(page, url, draft, mobile, scheme):
     expect(loc("[data-do=preview]")).to_have_attribute("aria-pressed", "true")
     expect(loc("#telemetry")).to_contain_text("Cached")
     loc("#sheets canvas[data-rendered]").first.wait_for()
+    check_pdf_download(page, "preview", "en", mobile)
     action("merge")
     expect(loc("dialog")).to_contain_text("Fast-Forward")
     action("confirm")

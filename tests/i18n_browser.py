@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from pr_workflow_browser import bounds, fixture
+from pr_workflow_browser import bounds, check_pdf_download, fixture
 
 
 # Include controls moved to the mobile sheet, even when it is closed.
@@ -108,6 +108,18 @@ def matrix(browser, url, width, height, scheme, lang):
             check(page, path, lang, mobile, scheme, first=True)
 
         other = "zh" if lang == "en" else "en"
+        for mode in ("preview", "redline"):
+            page.locator(f"[data-do={mode}]").click()
+            if not page.locator("#sheets").count():
+                page.locator("[data-do=build]").click()
+            page.locator("#sheets canvas[data-rendered]").first.wait_for(timeout=30000)
+            check(page, "/prs/pr-001", lang, mobile, scheme)
+            check_pdf_download(page, mode, lang, mobile)
+            flip(page, mobile)
+            check(page, "/prs/pr-001", other, mobile, scheme)
+            flip(page, mobile)
+        page.locator("[data-do=files]").click()
+
         peer = context.new_page()
         peer.goto(url + "/prs")
         check(peer, "/prs", lang, mobile, scheme)

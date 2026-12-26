@@ -531,6 +531,8 @@ MESSAGES = {
     "pr.column": ("Column (185%)", "栏宽 (185%)"),
     "pr.zoomOut": ("Zoom out", "缩小"),
     "pr.zoomIn": ("Zoom in", "放大"),
+    "pr.openPDF": ("Open PDF in a new tab", "在新标签页打开 PDF"),
+    "pr.downloadPDF": ("Download PDF", "下载 PDF"),
     "pr.loadingPDF": ("Loading PDF…", "加载 PDF…"),
     "pr.changed": ("Selection or revision changed. Try again.", "所选文件或版本已发生变化，请重试。"),
     "pr.buildFailed": ("PDF build failed.", "PDF 编译失败。"),
